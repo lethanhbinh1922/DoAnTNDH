@@ -5,7 +5,9 @@
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $ProjectRoot
 try {
-    python -m server.cli @args
+    $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+    $Python = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
+    & $Python -m server.cli @args
 }
 finally {
     Pop-Location

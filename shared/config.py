@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, FrozenSet, List
 
 from dotenv import load_dotenv
 
@@ -111,6 +111,23 @@ CLIENT_CONFIGS: Dict[str, Dict[str, object]] = {
     },
 }
 
+# Only these devices are exempt from blocking: the gateway (.1) and the registered sensors (.10-.16).
+# Extra devices: TNVER5_TRUSTED_IPS="192.168.1.20,192.168.1.21"
+TRUSTED_SENSOR_HOSTS = range(10, 17)
+
+
+def trusted_device_ips(subnet_prefix: str) -> FrozenSet[str]:
+    ips = {f"{subnet_prefix}.1", *(f"{subnet_prefix}.{h}" for h in TRUSTED_SENSOR_HOSTS)}
+    ips.update(ip.strip() for ip in os.getenv("TNVER5_TRUSTED_IPS", "").split(",") if ip.strip())
+    return frozenset(ips)
+
+
+# An IP is blocked only if it sent several clearly abnormal flows and is a main contributor.
+# Deviation = distance to the Normal baseline; live benign flows stay below ~1.1, attacks start at ~2.3.
+BLOCK_MIN_DEVIATION = 1.6
+BLOCK_MIN_FLOWS = 2
+BLOCK_MIN_SHARE_OF_TOP = 0.35
+
 # Network defaults
 SERVER_HOST = os.getenv("TNVER5_SERVER_HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("TNVER5_SERVER_PORT", "8000"))
@@ -133,6 +150,12 @@ GATEWAY_CONN_POOL_MAX = 24
 GATEWAY_BODY_BUFFER_MAX = 16
 GATEWAY_UDP_QUEUE_MAX = 128
 
+# After a client isolates itself it keeps observing the attack until it has this many DIFFERENT
+# windows (or the time runs out), so retraining sees the attack at several stages.
+INCIDENT_TARGET_WINDOWS = 8
+INCIDENT_COLLECT_SECS = 8.0
+INCIDENT_WINDOW_MAX_AGE_SECS = 30.0
+
 TRIGGER_CONN_POOL_PCT = 80.0
 TRIGGER_CONN_POOL_SECS = 3.0
 TRIGGER_HTTP_503_RATE = 40.0
@@ -146,6 +169,11 @@ TRIGGER_404_BURST_5S = 25
 TRIGGER_404_RATE_PCT = 60.0
 TRIGGER_INJECTION_5S = 6
 TRIGGER_HTTP_RPS_5S = 60
+
+# Explanations
+GNN_EPOCHS = 25
+XAI_BENCHMARK_KEEP_RATIO = 0.3  # every method keeps the same 30% of edges when compared
+XAI_QUEUE_MAX = 8  # alerts waiting for a GNNExplainer run; the oldest is dropped when full
 
 # Pre-Release Validation Gate thresholds
 VALIDATION_GATE_BASE_4CLS_MIN = 95.0

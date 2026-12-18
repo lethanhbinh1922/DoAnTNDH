@@ -34,6 +34,7 @@ class EdgeFlowerClient(fl.client.NumPyClient):
         graph_store: LocalGraphStore,
         health_monitor: EdgeHealthMonitor,
         on_model_updated: Optional[Callable[[int, List[str], float], None]] = None,
+        replay_fetcher: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> None:
         self.client_id = client_id
         self.domain = domain
@@ -41,6 +42,7 @@ class EdgeFlowerClient(fl.client.NumPyClient):
         self.graph_store = graph_store
         self.health_monitor = health_monitor
         self.on_model_updated = on_model_updated
+        self.replay_fetcher = replay_fetcher
 
     def get_properties(self, config: Dict[str, Any]) -> Dict[str, Any]:
         snap = self.model_store.get_snapshot()
@@ -76,12 +78,20 @@ class EdgeFlowerClient(fl.client.NumPyClient):
         class_names = json.loads(config.get("class_names_json", json.dumps(self.model_store.class_names)))
         version = int(config.get("version", self.model_store.version))
 
+        # Classes added after v1 are not in the local CSV graphs: get their anonymized subgraphs first,
+        # otherwise local training makes the model forget them.
+        replay_sha = str(config.get("class_replay_sha256", ""))
+        if replay_sha and replay_sha != self.graph_store.class_replay_sha256 and self.replay_fetcher:
+            self.graph_store.set_class_replay(self.replay_fetcher())
+
         # Work on an isolated local copy so live inference thread is never affected mid-epoch
         train_model = BotnetGAT(num_classes=len(class_names)).to(self.model_store.device)
         train_model.set_numpy_weights(parameters)
         train_model.train()
 
-        loader = self.graph_store.get_train_loader(batch_size=32, shuffle=True)
+        loader = self.graph_store.get_train_loader(
+            batch_size=32, shuffle=True, num_classes=len(class_names)
+        )
         optimizer = torch.optim.AdamW(train_model.parameters(), lr=lr, weight_decay=1e-4)
         criterion = nn.CrossEntropyLoss()
 
@@ -174,18 +184,38 @@ class EdgeFlowerClient(fl.client.NumPyClient):
         acc = float(accuracy_score(targets, preds) * 100.0)
         f1 = float(f1_score(targets, preds, average="macro", zero_division=0) * 100.0)
 
-        return (
-            round(float(avg_loss), 4),
-            int(len(targets)),
-            {
-                "client_id": self.client_id,
-                "domain": self.domain,
-                "accuracy": round(acc, 2),
-                "macro_f1": round(f1, 2),
-                "model_version": version,
-                "num_classes": len(class_names),
-            },
-        )
+        metrics: Dict[str, Any] = {
+            "client_id": self.client_id,
+            "domain": self.domain,
+            "accuracy": round(acc, 2),
+            "macro_f1": round(f1, 2),
+            "model_version": version,
+            "num_classes": len(class_names),
+        }
+        if config.get("report_recall"):
+            metrics["per_class_counts_json"] = json.dumps(
+                self._per_class_counts(eval_model, targets, preds, len(class_names))
+            )
+        if config.get("return_prototypes"):
+            metrics["prototypes_json"] = self.graph_store.compute_local_prototypes(
+                eval_model, class_names=class_names, version=version, device=self.model_store.device
+            ).model_dump_json()
+        return round(float(avg_loss), 4), int(len(targets)), metrics
+
+    def _per_class_counts(
+        self, model: BotnetGAT, targets: List[int], preds: List[int], num_classes: int
+    ) -> Dict[int, List[int]]:
+        """{class_id: [correct, total]} on local test graphs + validation graphs of the added classes."""
+        pairs = list(zip(targets, preds))
+        with torch.no_grad():
+            for g in self.graph_store.get_class_replay_graphs("val", num_classes):
+                pairs.append((int(g.y.item()), int(model(g.x, g.edge_index, g.edge_attr).argmax())))
+        counts: Dict[int, List[int]] = {}
+        for y, p in pairs:
+            c = counts.setdefault(y, [0, 0])
+            c[0] += int(y == p)
+            c[1] += 1
+        return counts
 
 
 class FlowerClientWorker:

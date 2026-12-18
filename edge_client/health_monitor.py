@@ -31,7 +31,9 @@ class EdgeHealthMonitor:
         self.ood_recency_secs = ood_recency_secs
         self._lock = threading.RLock()
         self._status: ClientStatus = ClientStatus.HEALTHY
+        self._status_seq: int = 0
         self._last_ood_ts: float = 0.0
+        self._unconfirmed_ood_ts = 0.0
         self._last_ood_ctx: Optional[OODContext] = None
         self._incident_reported: bool = False
         self._last_trigger_type: Optional[TriggerType] = None
@@ -41,12 +43,18 @@ class EdgeHealthMonitor:
         with self._lock:
             return self._status
 
+    def status_with_seq(self) -> Tuple[ClientStatus, int]:
+        with self._lock:
+            return self._status, self._status_seq
+
     def set_status(self, new_status: ClientStatus) -> None:
         with self._lock:
             self._status = new_status
+            self._status_seq += 1
             if new_status == ClientStatus.HEALTHY:
                 self._incident_reported = False
                 self._last_ood_ts = 0.0
+                self._unconfirmed_ood_ts = 0.0
                 self._last_ood_ctx = None
                 self._last_trigger_type = None
 
@@ -56,10 +64,26 @@ class EdgeHealthMonitor:
     def is_isolated(self) -> bool:
         return self.status == ClientStatus.AFFECTED_ISOLATED
 
-    def record_unknown_ood(self, ctx: OODContext) -> None:
+    def record_unknown_ood(self, ctx: OODContext, needs_confirmation: bool = False) -> None:
+        """Remember an unknown window (it isolates the client if the gateway is also affected).
+
+        needs_confirmation: the model itself recognizes a recently learned class and only the behavior
+        distance is a bit too large. One such window is not enough to isolate the client: it is often
+        the first or last moment of an attack it already knows. A second one in a row is.
+        """
         with self._lock:
-            self._last_ood_ts = time.time()
+            now = time.time()
+            confirmed = now - self._unconfirmed_ood_ts <= self.ood_recency_secs
+            if needs_confirmation and not confirmed:
+                self._unconfirmed_ood_ts = now
+                return
+            self._unconfirmed_ood_ts = 0.0
+            self._last_ood_ts = now
             self._last_ood_ctx = ctx
+
+    def record_known_attack(self) -> None:
+        with self._lock:
+            self._unconfirmed_ood_ts = 0.0
 
     def has_recent_unknown_ood(self) -> bool:
         with self._lock:
@@ -137,6 +161,7 @@ class EdgeHealthMonitor:
 
             # Dual condition satisfied! Isolate client immediately (NO local FL training!)
             self._status = ClientStatus.AFFECTED_ISOLATED
+            self._status_seq += 1
             self._incident_reported = True
             self._last_trigger_type = impact
             return True, impact, self._last_ood_ctx

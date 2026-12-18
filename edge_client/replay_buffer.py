@@ -1,6 +1,7 @@
 """Local Graph Storage & Replay Buffer for each Edge Client (edge_storage/<client_id>/)."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -10,9 +11,11 @@ from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 
 from shared.config import BASE_CLASS_NAMES, EDGE_STORAGE_DIR
+from shared.anonymizer import deserialize_graph
 from shared.gat_model import BotnetGAT, compute_file_sha256
+from shared.graph_stitch import CLASS_PROTOTYPE_GRAPHS, build_class_graphs, split_train_val, strip_to_core_data
 from shared.ood_engine import DualSpaceOODEngine
-from shared.schemas import PrototypeBankPayload
+from shared.schemas import PrototypeBankPayload, SerializedGraph
 
 
 class LocalGraphStore:
@@ -30,10 +33,50 @@ class LocalGraphStore:
         self.test_graphs: List[Data] = []
         self.scaler_meta: Dict[str, Any] = {}
         self.file_sha256: str = ""
+        # Classes learned after v1: {class_id: {"train": [...], "val": [...]}}
+        self.class_replay_path = self.root / "class_replay.json"
+        self.class_replay: Dict[int, Dict[str, List[Data]]] = {}
+        self.class_replay_sha256: str = ""
 
         # Auto-load if already provisioned on disk
         if self.graphs_path.exists():
             self.load_from_disk()
+        if self.class_replay_path.exists():
+            self.set_class_replay(json.loads(self.class_replay_path.read_text(encoding="utf-8")))
+
+    def set_class_replay(self, payload: Dict[str, Any], train_count: int = 44, val_count: int = 16) -> None:
+        """Build training windows for the added classes: shared anonymized attack subgraphs from the
+        Server + this client's own Normal graphs. Without them FedAvg forgets those classes, because
+        the local CSV graphs only contain the 4 base classes."""
+        normal_train = [g for g in self.train_graphs if int(g.y.item()) == 0]
+        normal_val = [g for g in self.test_graphs if int(g.y.item()) == 0]
+        seed = int(hashlib.sha256(self.client_id.encode("utf-8")).hexdigest()[:8], 16)
+        replay: Dict[int, Dict[str, List[Data]]] = {}
+        for cid_str, bundle in payload.get("classes", {}).items():
+            cid = int(cid_str)
+            subs = [
+                deserialize_graph(SerializedGraph.model_validate(sg), label_id=cid)
+                for sg in bundle["subgraphs"]
+            ]
+            sub_train, sub_val = split_train_val(subs)
+            replay[cid] = {
+                "train": build_class_graphs(sub_train, normal_train, cid, train_count, seed + cid),
+                "val": build_class_graphs(sub_val, normal_val, cid, val_count, seed + cid + 1000),
+                "proto": build_class_graphs(
+                    subs, normal_train, cid, CLASS_PROTOTYPE_GRAPHS, seed + cid + 2000
+                ),
+            }
+        self.class_replay = replay
+        self.class_replay_sha256 = str(payload.get("sha256", ""))
+        self.class_replay_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def clear_class_replay(self) -> None:
+        self.class_replay = {}
+        self.class_replay_sha256 = ""
+        self.class_replay_path.unlink(missing_ok=True)
+
+    def get_class_replay_graphs(self, split: str, num_classes: int) -> List[Data]:
+        return [g for cid, b in sorted(self.class_replay.items()) if cid < num_classes for g in b[split]]
 
     def save_provisioned_bytes(
         self,
@@ -80,8 +123,11 @@ class LocalGraphStore:
     def has_data(self) -> bool:
         return len(self.graphs) > 0
 
-    def get_train_loader(self, batch_size: int = 32, shuffle: bool = True) -> DataLoader:
-        return DataLoader(self.train_graphs, batch_size=batch_size, shuffle=shuffle)
+    def get_train_loader(
+        self, batch_size: int = 32, shuffle: bool = True, num_classes: int = len(BASE_CLASS_NAMES)
+    ) -> DataLoader:
+        graphs = self.train_graphs + self.get_class_replay_graphs("train", num_classes)
+        return DataLoader([strip_to_core_data(g) for g in graphs], batch_size=batch_size, shuffle=shuffle)
 
     def get_test_loader(self, batch_size: int = 32) -> DataLoader:
         return DataLoader(self.test_graphs, batch_size=batch_size, shuffle=False)
@@ -94,7 +140,8 @@ class LocalGraphStore:
         device: str = "cpu",
     ) -> PrototypeBankPayload:
         """Compute 128-dim GAT + 10-dim behavioral prototypes strictly on Edge (0 B data exported)."""
-        source = self.train_graphs if self.train_graphs else self.graphs
+        names = list(class_names or BASE_CLASS_NAMES)
+        source = (self.train_graphs or self.graphs) + self.get_class_replay_graphs("proto", len(names))
         ood = DualSpaceOODEngine(class_names=list(class_names or BASE_CLASS_NAMES), version=version)
         return ood.fit_from_graphs(
             model=model,

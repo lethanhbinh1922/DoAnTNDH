@@ -161,13 +161,17 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
                 f"{base_url}/api/cli/benchmark-xai",
                 json={"samples": 6, "edge_threads": 1, "gnn_epochs": 15},
             ).json()
-            assert len(bench["rows"]) == 6  # 3 clients x 2 methods (GNNExplainer & Attention_Rollout)
+            assert len(bench["rows"]) == 9  # 3 clients x (GNNExplainer, Attention_Rollout, Random)
             xai_state = client.get(f"{base_url}/api/xai/subgraphs").json()
             assert set(xai_state["latest_by_client"].keys()) == {"client1", "client2", "client3"}
 
             # 4. Baseline healthy check: all 3 IoT Gateways return HTTP 200 OK
             for cid in ("client1", "client2", "client3"):
                 assert client.get(f"http://127.0.0.1:{gw_ports[cid]}/iot/status").status_code == 200
+
+            # 4b. Recovering to the base model must not disable unknown-attack detection (step 5 needs it)
+            client.post(f"{base_url}/api/retrain/recover/client1")
+            assert edge_runtimes["client1"].model_store.get_snapshot().ood_engine.is_calibrated()
 
             # 5. Unknown Attack #1 (Slowloris) against client1 -> Real 503 + Dual-Condition Trigger!
             slow_socks_c1 = _open_slowloris_sockets(gw_ports["client1"], 26)
@@ -178,7 +182,7 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
 
             # Wait for DefenseWorker OOD + Dual-Condition Trigger -> INC-001 on Server
             inc_list = []
-            deadline = time.time() + 25.0
+            deadline = time.time() + 45.0
             while time.time() < deadline:
                 inc_list = client.get(f"{base_url}/api/incidents").json()["incidents"]
                 if inc_list:
@@ -239,6 +243,23 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
             assert by_cid["client2"]["fedeval_accuracy"] >= 85.0
             assert by_cid["client3"]["fedeval_accuracy"] >= 85.0
 
+            # 7b. After the model update each client explains every attack class, including the new one
+            def explained(client_id: str, source_kind: str) -> set:
+                history = client.get(f"{base_url}/api/xai/subgraphs?limit=500").json()["history"]
+                return {
+                    h["predicted_class"]
+                    for h in history
+                    if (h["client_id"], h["source_kind"], h["method"]) == (client_id, source_kind, "GNNExplainer")
+                }
+
+            deadline = time.time() + 45.0
+            while time.time() < deadline and not all(
+                len(explained(c, "MODEL_UPDATE")) == 4 for c in ("client2", "client3")
+            ):
+                time.sleep(0.3)
+            for cid in ("client2", "client3"):
+                assert "Slowloris" in explained(cid, "MODEL_UPDATE")
+
             # 8. Fire EXACT SAME Slowloris attack at vaccinated client2 & client3!
             slow_socks_c2 = _open_slowloris_sockets(gw_ports["client2"], 26)
             slow_socks_c3 = _open_slowloris_sockets(gw_ports["client3"], 26)
@@ -253,6 +274,12 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
                     break
                 time.sleep(0.35)
 
+            # The live alert is explained too, but the blocking above did not wait for it
+            deadline = time.time() + 20.0
+            while time.time() < deadline and not explained("client2", "LIVE"):
+                time.sleep(0.3)
+            assert "Slowloris" in explained("client2", "LIVE")
+
             assert edge_runtimes["client2"].gateway.get_telemetry().mitigated_total > 0
             assert edge_runtimes["client3"].gateway.get_telemetry().mitigated_total > 0
             assert edge_runtimes["client2"].health_monitor.is_healthy() is True
@@ -264,11 +291,17 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
             _close_sockets(slow_socks_c2)
             _close_sockets(slow_socks_c3)
 
+            # Closing the sockets makes the gateway emit last Slowloris flows; let them drain first, or
+            # the recovered client (now on v2) recognizes them and blocks 127.0.0.1 = this test.
+            time.sleep(2.0)
+
             # 9. Recover client1 -> HEALTHY & synced to Model v2
             rec = client.post(f"{base_url}/api/retrain/recover/client1").json()
             assert rec["status"] == "HEALTHY"
             assert rec["model_version"] == 2
             assert client.get(f"http://127.0.0.1:{gw_ports['client1']}/iot/status").status_code == 200
+
+            assert edge_runtimes["client1"].gateway.mitigation_rules == {}
 
             # 10. Verify sequential 5 -> 6 expansion (Unknown Attack #2: Credential Brute Force on client1)
             for i in range(18):
@@ -318,6 +351,15 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
             assert len(fl_res["rounds"]) == 1
             assert fl_res["rounds"][0]["global_acc"] >= 80.0
 
+            # 11b. The FedAvg model has prototypes for its OWN weights and still knows the added classes
+            from shared.gat_model import load_model_checkpoint
+
+            _, v4 = load_model_checkpoint(srv_state.get_model_version(4).checkpoint_path)
+            assert v4["prototypes"]["version"] == 4
+            assert {p["class_id"] for p in v4["prototypes"]["prototypes"]} == set(range(6))
+            recall = fl_res["rounds"][0]["per_class_recall"]
+            assert recall["Slowloris"] >= 80.0 and recall["BruteForce"] >= 80.0, recall
+
             # 12. Export thesis report tables (CSV & JSON from relational DB)
             exp = client.post(
                 f"{base_url}/api/cli/export-report",
@@ -325,6 +367,18 @@ def test_e2e_3clients_m10_and_unknown_attack_defense(tmp_path: Path):
             ).json()
             for fpath in exp["files"].values():
                 assert Path(fpath).exists()
+
+            # 13. Reset while a client is isolated: Server and client must agree afterwards
+            from shared.schemas import ClientStatus
+
+            for _ in range(3):
+                edge_runtimes["client3"].health_monitor.set_status(ClientStatus.AFFECTED_ISOLATED)
+                time.sleep(1.2)  # let a heartbeat report it
+                client.post(f"{base_url}/api/cli/reset")
+                time.sleep(1.5)
+                rows = client.get(f"{base_url}/api/cli/clients").json()["clients"]
+                assert {c["status"] for c in rows} == {"HEALTHY"}, rows
+                assert edge_runtimes["client3"].health_monitor.is_healthy()
 
     finally:
         _close_sockets(slow_socks_c1)

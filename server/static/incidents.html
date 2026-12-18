@@ -2,143 +2,166 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>TNver5 — Incidents, RCA & MITRE ATT&CK</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sự cố – TNver5</title>
+  <link rel="stylesheet" href="/shared/ui.css" />
   <link rel="stylesheet" href="/static/layout.css" />
 </head>
 <body>
-  <aside id="sidebar" class="sidebar"></aside>
-  <div class="main-wrap">
-    <header id="topbar" class="topbar"></header>
-    <main class="content">
-      <div class="ro-banner">
-        <strong>INCIDENT &amp; RCA TELEMETRY VIEW (READ-ONLY)</strong> — Hiển thị báo cáo sự cố chưa biết từ Edge Client. Để gán nhãn và huấn luyện lại mô hình trên giao diện Web, chuyển sang trang <a href="/retrain" style="color:#a78bfa;font-weight:700">/retrain (Model Retraining Studio)</a> hoặc dùng Terminal CLI <code>socctl</code>.
+  <main class="stack">
+    <div class="page-head">
+      <div>
+        <h1>Sự cố</h1>
+        <p class="muted">Các cuộc tấn công mà mô hình chưa biết, kèm phân tích nguyên nhân và đối chiếu MITRE ATT&amp;CK.</p>
       </div>
-      <div class="page-header">
-        <div>
-          <h2>Điều tra Sự cố Chưa biết, Phân tích RCA &amp; Đối chiếu MITRE ATT&amp;CK</h2>
-          <p>Phân tích Z-score 10 đặc trưng đồ thị, Subgraph XAI ẩn danh và bảng khớp hồ sơ tấn công (7+ nhóm Kali)</p>
-        </div>
-      </div>
-
-      <section class="card mb-12">
-        <div class="card-title"><span>Danh sách Sự cố Đã tiếp nhận (PostgreSQL)</span></div>
+      <a class="btn" href="/retrain">Gán nhãn và huấn luyện lại</a>
+    </div>
+    <section class="card">
+      <div class="card-head"><h2>Danh sách sự cố</h2></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Danh sách sự cố, cuộn ngang được">
         <table>
           <thead>
-            <tr>
-              <th>Mã Sự cố</th>
-              <th>Client nạn nhân</th>
-              <th>Trigger</th>
-              <th>Trạng thái</th>
-              <th>Nhãn đã gán</th>
-              <th>Top MITRE ATT&amp;CK</th>
-              <th>Subgraph Pruned</th>
-            </tr>
+            <tr><th scope="col">Mã</th><th scope="col">Nơi xảy ra</th><th scope="col">Dấu hiệu</th><th scope="col">Trạng thái</th><th scope="col">Nhãn đã gán</th><th scope="col">Khớp nhất với MITRE</th></tr>
           </thead>
-          <tbody id="inc-table"></tbody>
+          <tbody id="incidents"></tbody>
         </table>
-      </section>
-
-      <section id="inc-detail-area" class="grid-2 mt-16"></section>
-    </main>
-  </div>
+      </div>
+    </section>
+    <div id="detail"></div>
+  </main>
+  <script src="/shared/ui.js"></script>
   <script src="/static/common.js"></script>
   <script>
-    TN5.mountShell("/incidents");
-    let selectedIncId = null;
+    const { $, esc, morph, num, pct } = UI;
+    let selected = new URLSearchParams(location.search).get("id");
+    let last = null;
 
-    function renderDetail(inc) {
-      const area = document.getElementById("inc-detail-area");
-      if (!inc) {
-        area.innerHTML = `<div class="card" style="grid-column:1/-1"><div class="empty-state">Chưa có sự cố chưa biết nào được ghi nhận.</div></div>`;
-        return;
-      }
+    const ACTION = { CREATE_NEW_CLASS: "Tạo lớp mới", MERGE_VARIANT: "Gộp vào lớp đã có", ZERO_DAY_CLUSTER: "Giữ là nhóm lạ" };
+
+    // Dựng lời giải thích từ số liệu của sự cố; dữ liệu gốc và CLI giữ nguyên.
+    function story(inc, rca) {
+      const o = inc.ood_context || {};
+      const x = inc.anonymized_xai_subgraph || {};
+      const t = inc.impact_telemetry || {};
+      const z = (rca.feature_zscores || []).slice(0, 3).map((f) => `${f.feature} (${f.z_score >= 0 ? "+" : "−"}${num(Math.abs(f.z_score), 1)}σ)`);
+      const out = [];
+      if (o.behavior_distance !== undefined)
+        out.push(`<strong>Khác mọi lớp đã học.</strong> Khoảng cách hành vi ${num(o.behavior_distance, 2)}, ngưỡng cho phép ${num(o.behavior_threshold, 2)}.`);
+      if (z.length) out.push(`<strong>Đặc trưng lệch nhiều nhất so với lưu lượng bình thường:</strong> ${esc(z.join(", "))}.`);
+      if (x.total_edge_count) out.push(`<strong>GNNExplainer chỉ ra</strong> ${x.important_edge_count}/${x.total_edge_count} cạnh quyết định kết quả phân loại.`);
+      const hit = [];
+      if (t.conn_pool_pct >= 60) hit.push(`kết nối TCP ${t.conn_pool_active}/${t.conn_pool_max}`);
+      if (t.body_buffer_pct >= 60) hit.push(`bộ đệm POST ${t.body_buffer_active}/${t.body_buffer_max}`);
+      if (t.http_503_count) hit.push(`${t.http_503_count} phản hồi HTTP 503`);
+      if (t.account_locked) hit.push("tài khoản bị khoá");
+      if (t.account_compromised) hit.push("tài khoản bị chiếm");
+      if (t.telemetry_drop_pct > 0) hit.push(`rớt ${num(t.telemetry_drop_pct, 1)}% gói UDP`);
+      if (t.http_404_5s) hit.push(`${t.http_404_5s} lỗi 404 trong 5 giây`);
+      if (t.injection_hits_5s) hit.push(`${t.injection_hits_5s} yêu cầu tiêm mã trong 5 giây`);
+      if (hit.length) out.push(`<strong>Ảnh hưởng lên gateway:</strong> ${esc(hit.join(", "))}.`);
+      return out;
+    }
+
+    function zChart(list) {
+      const max = Math.max(3, ...list.map((z) => Math.abs(z.z_score)));
+      return list
+        .map((z) => {
+          const a = Math.abs(z.z_score);
+          const word = a >= 3 ? " · rất lệch" : a >= 1.5 ? " · lệch" : "";
+          return `
+            <div class="meter" data-tone="${a >= 3 ? "bad" : a >= 1.5 ? "warn" : ""}">
+              <div class="meter-label"><span class="mono">${esc(z.feature)}</span><span>${z.z_score >= 0 ? "+" : "−"}${num(a, 2)}σ${word}</span></div>
+              <div class="meter-track" aria-hidden="true"><div class="meter-fill" style="width:${((a / max) * 100).toFixed(1)}%"></div></div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    function detail(inc) {
       const rca = inc.rca_report || {};
       const pa = inc.privacy_audit || {};
-      const zlist = (rca.feature_zscores || []).slice(0, 8);
-      const maxZ = Math.max(3, ...zlist.map((z) => Math.abs(z.z_score)));
-      const zBars = zlist.map((z) => {
-        const w = Math.min(100, (Math.abs(z.z_score) / maxZ) * 100);
-        const col = Math.abs(z.z_score) >= 3 ? "red" : Math.abs(z.z_score) >= 1.5 ? "amber" : "cyan";
-        return `
-          <div class="meter-row">
-            <div class="meter-label"><span class="mono">${TN5.esc(z.feature)}</span><span class="mono">${z.z_score >= 0 ? "+" : ""}${z.z_score.toFixed(2)}σ (inc=${z.incident_mean.toFixed(2)})</span></div>
-            <div class="meter-track"><div class="meter-fill ${col}" style="width:${w.toFixed(1)}%"></div></div>
-          </div>`;
-      }).join("");
-
-      const mitreRows = (rca.mitre_matches || []).map((m) => `
-        <tr>
-          <td><strong>${TN5.esc(m.attack_name)}</strong></td>
-          <td class="mono" style="color:#a78bfa">${TN5.esc(m.mitre_id)}</td>
-          <td class="mono">${m.feature_similarity.toFixed(3)}</td>
-          <td class="mono">${m.impact_similarity.toFixed(3)}</td>
-          <td class="mono" style="color:#86efac"><strong>${(m.match_score * 100).toFixed(1)}%</strong></td>
-          <td><span class="badge cyan">${TN5.esc(m.suggested_action)}</span></td>
-        </tr>`).join("");
-
-      area.innerHTML = `
-        <div class="card">
-          <div class="card-title">
-            <span>Phân tích RCA — ${TN5.esc(inc.incident_id)} (${TN5.esc(inc.client_id)})</span>
-            <span class="badge red">${TN5.esc(inc.status)}</span>
+      const sub = inc.anonymized_xai_subgraph;
+      const matches = rca.mitre_matches || inc.mitre_matches || [];
+      const top = matches[0];
+      const lines = story(inc, rca);
+      return `
+        <section class="cols-2" aria-label="Chi tiết ${esc(inc.incident_id)}">
+          <div class="stack">
+            <article class="card">
+              <div class="card-head"><h2>Vì sao ${esc(inc.incident_id)} được coi là tấn công mới</h2></div>
+              <div class="stack">
+                ${top ? `<p>Giống <strong>${esc(UI.plain(top.attack_name))}</strong> (${esc(top.mitre_id)}) nhất, điểm khớp ${pct(top.match_score * 100)}. Đề xuất: ${esc((ACTION[rca.recommended_action] || rca.recommended_action || "").toLowerCase())}${rca.recommended_class_name ? ` “${esc(rca.recommended_class_name)}”` : ""}.</p>` : ""}
+                <ol class="bullets">${lines.map((l) => `<li>${l}</li>`).join("")}</ol>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-head"><h2>Mức lệch so với lưu lượng bình thường</h2><p class="muted small">Đơn vị σ (độ lệch chuẩn). Từ 3σ trở lên là rất lệch.</p></div>
+              ${zChart(rca.feature_zscores || [])}
+            </article>
           </div>
-          <p style="font-size:13px;line-height:1.6;margin-bottom:10px">${TN5.esc(rca.root_cause_summary || "")}</p>
-          <ul style="padding-left:18px;font-size:12.5px;line-height:1.7;color:#cbd5e1;margin-bottom:14px">
-            ${(rca.causal_chain || []).map((s) => `<li>${TN5.esc(s)}</li>`).join("")}
-          </ul>
-          <div class="card-title" style="margin-top:8px"><span>Biểu đồ Z-Score 10 Đặc trưng Cạnh vs Normal</span></div>
-          ${zBars}
-        </div>
-        <div style="display:flex;flex-direction:column;gap:16px">
-          <div class="card danger">
-            <div class="card-title">
-              <span>Subgraph Sự cố Ẩn danh (Subgraph-Only Privacy)</span>
-              <span class="badge green">${Number(pa.edges_pruned_pct || 0).toFixed(1)}% cạnh nội bộ đã cắt bỏ · 0 Raw IP</span>
-            </div>
-            ${TN5.renderSubgraphSVG(inc.anonymized_xai_subgraph, 520, 255)}
-            ${TN5.renderSubgraphExplanation(inc.anonymized_xai_subgraph, true)}
+          <div class="stack">
+            <article class="card">
+              <div class="card-head"><h2>Đồ thị giải thích</h2><p class="muted small">Đã ẩn danh trước khi gửi lên Cloud: lược ${pct(pa.edges_pruned_pct || 0)} số cạnh, địa chỉ IP thay bằng mã băm.</p></div>
+              <div class="stack">
+                ${UI.graph(sub, "inc") || UI.empty("Chưa có đồ thị")}
+                ${UI.LEGEND}
+                ${UI.explanation(sub)}
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-head"><h2>Đối chiếu MITRE ATT&amp;CK</h2><p class="muted small">Điểm khớp = 0.6 × đặc trưng + 0.4 × ảnh hưởng.</p></div>
+              <div class="scroll" tabindex="0" role="region" aria-label="Bảng đối chiếu MITRE, cuộn ngang được">
+                <table>
+                  <thead><tr><th scope="col">Kiểu tấn công</th><th scope="col" class="num">Đặc trưng</th><th scope="col" class="num">Ảnh hưởng</th><th scope="col" class="num">Điểm khớp</th><th scope="col">Đề xuất</th></tr></thead>
+                  <tbody>${matches
+                    .map(
+                      (m) => `<tr data-key="${esc(m.profile_id || m.attack_name)}"><th scope="row">${esc(UI.plain(m.attack_name))} <span class="muted" style="display:block;font-weight:400">${esc(m.mitre_id)}</span></th><td class="num">${num(m.feature_similarity, 3)}</td><td class="num">${num(m.impact_similarity, 3)}</td><td class="num"><strong>${pct(m.match_score * 100)}</strong></td><td class="nowrap">${esc(ACTION[m.suggested_action] || m.suggested_action)}</td></tr>`
+                    )
+                    .join("")}</tbody>
+                </table>
+              </div>
+            </article>
           </div>
-          <div class="card">
-            <div class="card-title"><span>Bảng Đối chiếu MITRE ATT&amp;CK (0.6·Feat + 0.4·Impact)</span></div>
-            <table>
-              <thead><tr><th>Hồ sơ Tấn công</th><th>MITRE</th><th>Feat</th><th>Impact</th><th>Match</th><th>Đề xuất</th></tr></thead>
-              <tbody>${mitreRows}</tbody>
-            </table>
-          </div>
-        </div>
-      `;
+        </section>`;
     }
 
-    async function load() {
-      const res = await fetch("/api/incidents");
-      if (!res.ok) return;
-      const d = await res.json();
+    function render(d) {
+      last = d;
       const incs = d.incidents || [];
-      if (!selectedIncId && incs.length > 0) selectedIncId = incs[0].incident_id;
-      document.getElementById("inc-table").innerHTML = incs.length === 0
-        ? `<tr><td colspan="7" class="empty-state">Chưa có sự cố nào. Bắn tấn công chưa biết từ Kali Linux vào client1 (:9001) để kích hoạt.</td></tr>`
-        : incs.map((inc) => {
-            const top = (inc.mitre_matches || [])[0] || {};
-            const pa = inc.privacy_audit || {};
-            const sel = inc.incident_id === selectedIncId ? "style='background:rgba(56,189,248,0.1)'" : "";
-            return `<tr ${sel} onclick="selectInc('${inc.incident_id}')" style="cursor:pointer">
-              <td><strong style="color:#fca5a5">${TN5.esc(inc.incident_id)}</strong></td>
-              <td>${TN5.esc(inc.client_id)} (${TN5.esc(inc.domain)})</td>
-              <td class="mono">${TN5.esc(inc.trigger_type)}</td>
-              <td><span class="badge amber">${TN5.esc(inc.status)}</span></td>
-              <td><strong style="color:#86efac">${TN5.esc(inc.assigned_label || "-")}</strong></td>
-              <td>${top.attack_name ? `${TN5.esc(top.attack_name)} [${TN5.esc(top.mitre_id)}] (${(top.match_score * 100).toFixed(0)}%)` : "-"}</td>
-              <td class="mono" style="color:#38bdf8">${Number(pa.edges_pruned_pct || 0).toFixed(1)}% (0 IP)</td>
-            </tr>`;
-          }).join("");
-      const active = incs.find((i) => i.incident_id === selectedIncId) || incs[0];
-      renderDetail(active);
+      const cur = incs.find((i) => i.incident_id === selected) || incs[0];
+      morph(
+        $("incidents"),
+        incs.length
+          ? incs
+              .map((i) => {
+                const top = (i.mitre_matches || [])[0];
+                const on = i === cur;
+                return `<tr data-key="${esc(i.incident_id)}"${on ? ' aria-current="true"' : ""}>
+                  <td><button class="link-btn" type="button" data-do="select" data-id="${esc(i.incident_id)}" aria-pressed="${on}">${esc(i.incident_id)}</button></td>
+                  <td>${esc(i.client_id)} <span class="muted">${esc(UI.domain(i.domain))}</span></td>
+                  <td>${esc(UI.trigger(i.trigger_type))}</td>
+                  <td>${UI.statusBadge(UI.INCIDENT, i.status)}</td>
+                  <td>${esc(i.assigned_label || "–")}</td>
+                  <td>${top ? `${esc(UI.plain(top.attack_name))} <span class="muted">${esc(top.mitre_id)}, ${pct(top.match_score * 100, 0)}</span>` : "–"}</td>
+                </tr>`;
+              })
+              .join("")
+          : UI.emptyRow(6, "Chưa có sự cố nào", "Khi một Edge Client gặp tấn công mà mô hình chưa biết, báo cáo sẽ hiện ở đây.")
+      );
+      morph($("detail"), cur ? detail(cur) : "");
     }
 
-    window.selectInc = (id) => { selectedIncId = id; load(); };
-    load();
-    setInterval(load, 3000);
-    TN5.onMessage(() => load());
+    TN5.mountShell("/incidents");
+    const load = UI.live("/api/incidents", 3000, render);
+    UI.actions({
+      select: (d) => {
+        selected = d.id;
+        history.replaceState(null, "", `?id=${encodeURIComponent(d.id)}`);
+        render(last);
+        UI.announce(`Đang xem ${d.id}`);
+      },
+    });
+    TN5.onMessage(load);
   </script>
 </body>
 </html>

@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from edge_client.defense_worker import DefenseWorker
+from edge_client.explain_worker import ExplainWorker
 from edge_client.fl_worker import EdgeFlowerClient, FlowerClientWorker
 from edge_client.health_monitor import EdgeHealthMonitor
 from edge_client.iot_gateway import IoTGateway
@@ -36,8 +37,11 @@ from shared.config import (
     EDGE_STORAGE_DIR,
     ENABLE_SCAPY_SNIFFER,
     FLOWER_PORT,
+    GNN_EPOCHS,
     MITIGATION_MODE,
     SERVER_PORT,
+    XAI_BENCHMARK_KEEP_RATIO,
+    trusted_device_ips,
 )
 from shared.flow_extractor import LiveFlowGraphExtractor
 from shared.schemas import (
@@ -52,12 +56,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelna
 logger = logging.getLogger("tnver5.edge")
 
 EDGE_STATIC_DIR = Path(__file__).resolve().parent / "static"
+SHARED_STATIC_DIR = Path(__file__).resolve().parent.parent / "shared" / "static"
 
 
 class EdgeBenchmarkRequest(BaseModel):
     samples: int = 12
     edge_threads: int = 1
-    gnn_epochs: int = 40
+    gnn_epochs: int = GNN_EPOCHS
 
 
 class UnblockMitigationRequest(BaseModel):
@@ -87,6 +92,7 @@ class EdgeClientRuntime:
         self.domain = str(cfg["domain"])
         self.display_name = str(cfg["display_name"])
         self.subnet_prefix = str(cfg["subnet_prefix"])
+        self.trusted_ips = trusted_device_ips(self.subnet_prefix)
         self.ui_port = int(ui_port if ui_port is not None else cfg["ui_port"])
         self.gateway_port = int(gateway_port if gateway_port is not None else cfg["gateway_port"])
 
@@ -136,6 +142,16 @@ class EdgeClientRuntime:
         self._ui_sockets: Set[WebSocket] = set()
         self._bg_tasks: List[asyncio.Task] = []
 
+        self.explain_worker = ExplainWorker(
+            client_id=self.client_id,
+            domain=self.domain,
+            server_http_url=self.server_http_url,
+            anonymizer=self.anonymizer,
+            flow_extractor=self.flow_extractor,
+            graph_store=self.graph_store,
+            replay_fetcher=self._fetch_class_replay,
+            on_result=self._on_explanation_ready,
+        )
         self.defense_worker = DefenseWorker(
             client_id=self.client_id,
             domain=self.domain,
@@ -145,6 +161,8 @@ class EdgeClientRuntime:
             health_monitor=self.health_monitor,
             flow_extractor=self.flow_extractor,
             anonymizer=self.anonymizer,
+            trusted_ips=self.trusted_ips,
+            explain_worker=self.explain_worker,
             on_local_event=self._broadcast_from_thread,
         )
 
@@ -154,6 +172,7 @@ class EdgeClientRuntime:
             model_store=self.model_store,
             graph_store=self.graph_store,
             health_monitor=self.health_monitor,
+            replay_fetcher=self._fetch_class_replay,
             on_model_updated=self._on_flower_model_updated,
         )
         self.flower_worker = FlowerClientWorker(
@@ -168,6 +187,25 @@ class EdgeClientRuntime:
         if mean and scale:
             self.flow_extractor.update_scaler(mean, scale, proto_map=proto_map)
 
+    def _compute_prototypes(self, model, class_names: List[str], version: int):
+        """Prototypes from local graphs; None when no graphs have been provisioned yet."""
+        if not self.graph_store.has_data():
+            logger.warning("[%s] No local graphs: unknown-attack detection is not calibrated", self.client_id)
+            return None
+        return self.graph_store.compute_local_prototypes(
+            model, class_names=class_names, version=version, device=self.model_store.device
+        )
+
+    def _fetch_class_replay(self) -> Dict[str, Any]:
+        """Download the anonymized attack subgraphs of the classes added after v1 (called by fit)."""
+        with httpx.Client(timeout=30.0, trust_env=False) as client:
+            resp = client.get(
+                f"{self.server_http_url}/api/provisioning/class-replay",
+                params={"client_id": self.client_id},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     def _on_flower_model_updated(self, version: int, class_names: List[str], swap_ms: float) -> None:
         logger.info(
             "[%s] Atomic Hot-Reload completed -> Model v%d (%d classes) in %.3f ms",
@@ -176,6 +214,8 @@ class EdgeClientRuntime:
             len(class_names),
             swap_ms,
         )
+        # Explain known attacks again with the new global model (runs in the background)
+        self.explain_worker.submit_model_update(self.model_store.get_snapshot())
         self._broadcast_from_thread(
             {
                 "type": "model_reloaded",
@@ -185,6 +225,10 @@ class EdgeClientRuntime:
                 "timestamp": utc_now_iso(),
             }
         )
+
+    def _on_explanation_ready(self, local_view: Dict[str, Any]) -> None:
+        if local_view["source_kind"] == "LIVE":
+            self.defense_worker.attach_explanation(local_view)
 
     def _broadcast_from_thread(self, payload: Dict[str, Any]) -> None:
         if self._loop and self._loop.is_running():
@@ -212,8 +256,10 @@ class EdgeClientRuntime:
                 gateway_port=self.gateway_port,
                 flow_callback=self.flow_extractor.add_flow,
                 iface=self.scapy_iface,
+                trusted_ips=self.trusted_ips,
             )
             self.scapy_sniffer.start()
+        self.explain_worker.start()
         self.defense_worker.start()
         if self.enable_flower:
             self.flower_worker.start()
@@ -236,6 +282,7 @@ class EdgeClientRuntime:
             t.cancel()
         self._bg_tasks.clear()
         self.defense_worker.stop()
+        self.explain_worker.stop()
         self.flower_worker.stop()
         if self.scapy_sniffer is not None:
             self.scapy_sniffer.stop()
@@ -266,6 +313,7 @@ class EdgeClientRuntime:
             ).model_dump(),
             "recent_detections": self.defense_worker.get_recent_detections()[:30],
             "latest_subgraph": self.defense_worker.get_latest_subgraph(),
+            "explain_stats": self.explain_worker.get_stats(),
             "timestamp": utc_now_iso(),
         }
 
@@ -332,7 +380,9 @@ class EdgeClientRuntime:
             tmp_path.write_bytes(resp.content)
 
         t0 = time.perf_counter()
-        snap = self.model_store.load_from_checkpoint(tmp_path)
+        snap = await asyncio.to_thread(
+            self.model_store.load_from_checkpoint, tmp_path, self._compute_prototypes
+        )
         swap_ms = (time.perf_counter() - t0) * 1000.0
         self._on_flower_model_updated(snap.version, list(snap.class_names), swap_ms)
 
@@ -368,7 +418,7 @@ class EdgeClientRuntime:
         }
 
     def run_edge_xai_benchmark(
-        self, samples: int = 12, edge_threads: int = 1, gnn_epochs: int = 40
+        self, samples: int = 12, edge_threads: int = 1, gnn_epochs: int = GNN_EPOCHS
     ) -> Dict[str, Any]:
         """Execute M10 XAI evaluation (GNNExplainer + Attention Rollout) on local UNSW Test graphs.
 
@@ -388,40 +438,33 @@ class EdgeClientRuntime:
         results: Dict[str, List[Dict[str, float]]] = {
             "GNNExplainer": [],
             "Attention_Rollout": [],
+            "Random": [],  # control: an explainer is only useful if it clearly beats this row
         }
         representative_subgraphs: List[Dict[str, Any]] = []
         serialized_for_cloud: List[Dict[str, Any]] = []
+        rng = torch.Generator().manual_seed(0)
+
+        def evaluate(method: str, graph, target: int, scores: torch.Tensor, latency_ms: float):
+            m = eval_subgraph_metrics(
+                snap.model, graph, scores, target_cls=target, keep_ratio=XAI_BENCHMARK_KEEP_RATIO
+            )
+            results[method].append(
+                {k: float(m[k] or 0.0) for k in ("fidelity_plus", "fidelity_minus", "sparsity", "hit_rate")}
+                | {"latency_ms": float(latency_ms)}
+            )
+            return m
 
         for idx, (true_cls, cname, g) in enumerate(selected):
-            # 1. GNNExplainer (Edge 1-thread CPU)
             gnn_scores, lat_gnn = benchmark_xai_with_threads(
                 snap.model, g, method="GNNExplainer", num_threads=edge_threads, gnn_epochs=gnn_epochs
             )
-            m_gnn = eval_subgraph_metrics(snap.model, g, gnn_scores, target_cls=true_cls)
-            results["GNNExplainer"].append(
-                {
-                    "fidelity_plus": float(m_gnn["fidelity_plus"] or 0.0),
-                    "fidelity_minus": float(m_gnn["fidelity_minus"] or 0.0),
-                    "sparsity": float(m_gnn["sparsity"] or 0.0),
-                    "hit_rate": float(m_gnn["hit_rate"] or 0.0),
-                    "latency_ms": float(lat_gnn),
-                }
-            )
-
-            # 2. Attention Rollout (Edge 1-thread CPU)
+            m_gnn = evaluate("GNNExplainer", g, true_cls, gnn_scores, lat_gnn)
             att_scores, lat_att = benchmark_xai_with_threads(
                 snap.model, g, method="Attention_Rollout", num_threads=edge_threads
             )
-            m_att = eval_subgraph_metrics(snap.model, g, att_scores, target_cls=true_cls)
-            results["Attention_Rollout"].append(
-                {
-                    "fidelity_plus": float(m_att["fidelity_plus"] or 0.0),
-                    "fidelity_minus": float(m_att["fidelity_minus"] or 0.0),
-                    "sparsity": float(m_att["sparsity"] or 0.0),
-                    "hit_rate": float(m_att["hit_rate"] or 0.0),
-                    "latency_ms": float(lat_att),
-                }
-            )
+            evaluate("Attention_Rollout", g, true_cls, att_scores, lat_att)
+            for _ in range(5):
+                evaluate("Random", g, true_cls, torch.rand(g.num_edges, generator=rng), 0.0)
 
             # Capture anonymized representative subgraph for each attack class (1 per class)
             if idx < 3:
@@ -432,7 +475,7 @@ class EdgeClientRuntime:
                     method="GNNExplainer",
                     latency_ms=lat_gnn,
                     predicted_class=cname,
-                    confidence=0.99,
+                    confidence=m_gnn["probability"],
                     domain=self.domain,
                     include_local_masked_ip=False,
                     scaler_mean=self.flow_extractor.scaler_mean,
@@ -442,6 +485,7 @@ class EdgeClientRuntime:
                     {
                         "category": cname,
                         "class_id": true_cls,
+                        "confidence": m_gnn["probability"],
                         "subgraph": anon_sub.model_dump(),
                     }
                 )
@@ -469,8 +513,9 @@ class EdgeClientRuntime:
             rep = representative_subgraphs[0]
             self.defense_worker._latest_xai_subgraph = {
                 "predicted_class": rep["category"],
-                "confidence": 0.99,
+                "confidence": rep["confidence"],
                 "is_ood": False,
+                "source_kind": "BENCHMARK",
                 "subgraph": rep["subgraph"],
                 "timestamp": utc_now_iso(),
             }
@@ -491,7 +536,11 @@ class EdgeClientRuntime:
         self.flow_extractor.clear()
         snap = self.get_state_snapshot()
         await self.broadcast_ui({"type": "state", "data": snap})
-        return {**res, "telemetry": snap["telemetry"]}
+        return {
+            **res,
+            "telemetry": snap["telemetry"],
+            "status_seq": self.health_monitor.status_with_seq()[1],
+        }
 
     async def recover_client(self, target_version: Optional[int] = None) -> Dict[str, Any]:
         """Cleanly restore gateway service, return to HEALTHY, and sync to latest global model."""
@@ -512,6 +561,7 @@ class EdgeClientRuntime:
         return {
             "client_id": self.client_id,
             "status": self.health_monitor.status.value,
+            "status_seq": self.health_monitor.status_with_seq()[1],
             "model_version": self.model_store.version,
             "sync": sync_info,
         }
@@ -522,20 +572,19 @@ class EdgeClientRuntime:
         self.flow_extractor.clear()
         self.defense_worker.clear_ood_buffer()
         self.health_monitor.set_status(ClientStatus.HEALTHY)
+        self.graph_store.clear_class_replay()
         if self.base_model_path.exists():
-            self.model_store.load_from_checkpoint(self.base_model_path)
-            if self.graph_store.has_data():
-                snap = self.model_store.get_snapshot()
-                proto = await asyncio.to_thread(
-                    self.graph_store.compute_local_prototypes,
-                    snap.model,
-                    list(BASE_CLASS_NAMES),
-                    1,
-                    self.model_store.device,
-                )
-                self.model_store.update_prototypes(proto)
+            await asyncio.to_thread(
+                self.model_store.load_from_checkpoint, self.base_model_path, self._compute_prototypes
+            )
         await self.broadcast_ui({"type": "reset", "version": 1})
-        return {"client_id": self.client_id, "status": "HEALTHY", "model_version": 1}
+        status, status_seq = self.health_monitor.status_with_seq()
+        return {
+            "client_id": self.client_id,
+            "status": status.value,
+            "status_seq": status_seq,
+            "model_version": 1,
+        }
 
     # --- Server Background Communication Loops ---
 
@@ -563,13 +612,17 @@ class EdgeClientRuntime:
                         if r.status_code == 200:
                             registered = True
                             # Sync latest global prototypes if Server already has them
+                            # (only for the model this client is running: the newest global model
+                            # may not have been deployed here yet)
                             g_proto = r.json().get("global_prototypes")
-                            if g_proto:
+                            if g_proto and g_proto.get("version") == self.model_store.version:
                                 self.model_store.update_prototypes(g_proto)
 
+                    status, status_seq = self.health_monitor.status_with_seq()
                     hb = ClientHeartbeatPayload(
                         client_id=self.client_id,
-                        status=self.health_monitor.status,
+                        status=status,
+                        status_seq=status_seq,
                         model_version=self.model_store.version,
                         class_names=self.model_store.class_names,
                         local_graph_count=len(self.graph_store.graphs),
@@ -621,7 +674,7 @@ class EdgeClientRuntime:
                             elif cmd == "benchmark_xai":
                                 samples = int(msg.get("samples", 12))
                                 threads = int(msg.get("edge_threads", 1))
-                                gnn_epochs = int(msg.get("gnn_epochs", 40))
+                                gnn_epochs = int(msg.get("gnn_epochs", GNN_EPOCHS))
                                 reply["data"] = await asyncio.to_thread(
                                     self.run_edge_xai_benchmark, samples, threads, gnn_epochs
                                 )
@@ -660,12 +713,13 @@ def create_edge_app(runtime: EdgeClientRuntime) -> FastAPI:
     @app.middleware("http")
     async def disable_edge_static_cache(request, call_next):
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if request.url.path == "/" or request.url.path.startswith(("/static/", "/shared/")):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         return response
 
     if EDGE_STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(EDGE_STATIC_DIR)), name="static")
+    app.mount("/shared", StaticFiles(directory=str(SHARED_STATIC_DIR)), name="shared")
 
     @app.get("/")
     async def index():

@@ -1,6 +1,7 @@
 """Router 8: Staged CSV-to-Graph Provisioning API (/api/provisioning/*)."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -21,6 +22,13 @@ async def get_provisioning_manifest(request: Request):
             detail="Dataset manifest not found. Run `socctl prepare-data` first.",
         )
     return manifest
+
+
+@router.get("/api/provisioning/class-replay")
+async def get_class_replay(request: Request, client_id: str = ""):
+    """Anonymized attack subgraphs of classes added after v1 (0 raw IPs), used in local FedAvg training."""
+    st = request.app.state.server_state
+    return await asyncio.to_thread(st.share_class_replay, client_id)
 
 
 @router.get("/api/provisioning/graphs/{client_id}")

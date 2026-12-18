@@ -2,472 +2,528 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>TNver5 — Model Retraining & Rollout Studio</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Huấn luyện lại – TNver5</title>
+  <link rel="stylesheet" href="/shared/ui.css" />
   <link rel="stylesheet" href="/static/layout.css" />
 </head>
 <body>
-  <aside id="sidebar" class="sidebar"></aside>
-  <div class="main-wrap">
-    <header id="topbar" class="topbar"></header>
-    <main class="content">
-      <div class="ro-banner" style="background:rgba(167,139,250,0.1);border-color:rgba(167,139,250,0.35);color:#e9d5ff">
-        <strong>MODEL RETRAINING &amp; TARGETED ROLLOUT STUDIO</strong> — Huấn luyện lại PyTorch <code>BotnetGAT</code> thật (<code>4 → 5 → K</code>) trên báo cáo sự cố thật nhận từ Edge Client, đồng bộ 100% với CLI <code>socctl</code> và PostgreSQL. Tuyệt đối không có nút giả lập tấn công.
+  <main class="stack">
+    <div class="page-head">
+      <div>
+        <h1>Huấn luyện lại</h1>
+        <p class="muted">Dạy mô hình nhận ra một kiểu tấn công mới qua 4 bước. Có thể làm tại đây hoặc bằng lệnh <code>socctl</code>.</p>
       </div>
-      <div class="page-header">
-        <div>
-          <h2>Trung tâm Gán nhãn, Huấn luyện lại Mô hình &amp; Tiêm phòng Client Khỏe mạnh</h2>
-          <p>Phối Subgraph tấn công ẩn danh với nền <code>server_base_replay.pt</code> · Kiểm định Pre-Release Validation Gate · Targeted Rollout chỉ cho Client HEALTHY</p>
-        </div>
-      </div>
+    </div>
 
-      <section class="grid-2">
-        <!-- Left Column: Control Pipeline (Label -> Retrain -> Deploy -> Recover) -->
-        <div style="display:flex;flex-direction:column;gap:16px">
-          <div class="card">
-            <div class="card-title">
-              <span>Bước 1: Chọn Sự cố Thật &amp; Gán nhãn (Global Schema Expansion)</span>
-              <span class="badge purple" id="inc-status-badge">-</span>
-            </div>
-            <div class="form-row">
-              <label for="inc-select">Sự cố Chưa biết Đã tiếp nhận từ Edge</label>
-              <select id="inc-select" class="form-control"></select>
-            </div>
-            <div id="inc-summary-box" style="font-size:12px;color:#cbd5e1;background:#080d1a;padding:10px;border-radius:8px;margin-bottom:12px;line-height:1.55">
-              Chưa có sự cố nào. Bắn tấn công chưa biết từ Kali Linux vào <code>client1 (:9001)</code> để ghi nhận sự cố thật.
-            </div>
-            <div class="grid-2">
-              <div class="form-row">
-                <label for="label-mode">Chế độ Gán nhãn</label>
-                <select id="label-mode" class="form-control">
-                  <option value="NEW_CLASS">Tạo lớp tấn công mới (K → K+1)</option>
-                  <option value="MERGE_VARIANT">Gộp biến thể vào lớp đã biết</option>
+    <section class="card" aria-labelledby="pick-h">
+      <div class="card-head"><h2 id="pick-h">Sự cố đang xử lý</h2><span id="inc-status"></span></div>
+      <div class="cols-2">
+        <div class="field">
+          <label for="inc-select">Chọn sự cố</label>
+          <select id="inc-select" class="input"></select>
+        </div>
+        <div id="inc-summary"></div>
+      </div>
+    </section>
+
+    <div class="cols-2">
+      <div class="stack">
+        <section class="card step" id="step-1" aria-labelledby="s1">
+          <div class="card-head"><h2 id="s1"><span class="step-no">1</span>Gán nhãn</h2><span data-role="state"></span></div>
+          <div class="stack">
+            <div class="fields">
+              <div class="field">
+                <label for="label-mode">Cách gán</label>
+                <select id="label-mode" class="input">
+                  <option value="NEW_CLASS">Tạo lớp tấn công mới</option>
+                  <option value="MERGE_VARIANT">Gộp vào lớp đã có</option>
                 </select>
               </div>
-              <div class="form-row">
-                <label for="label-name">Tên lớp tấn công (hoặc chọn lớp cũ)</label>
-                <input id="label-name" class="form-control" placeholder="vd: Slowloris, BruteForce, UDPFlood..." />
+              <div class="field" id="new-wrap">
+                <label for="label-name">Tên lớp mới</label>
+                <input id="label-name" class="input" autocomplete="off" spellcheck="false" placeholder="Ví dụ: Slowloris" aria-describedby="label-note" />
+              </div>
+              <div class="field" id="old-wrap" hidden>
+                <label for="label-existing">Lớp đã có</label>
+                <select id="label-existing" class="input"></select>
               </div>
             </div>
-            <div class="form-row">
-              <label for="mit-family">Hồ sơ Surgical Mitigation áp dụng cho lớp này</label>
-              <select id="mit-family" class="form-control">
-                <option value="slowloris">slowloris — Cắt socket nửa mở (0.25s header deadline)</option>
-                <option value="slow_post">slow_post — Thu hồi luồng POST body chậm</option>
-                <option value="bruteforce">bruteforce — Chặn 429 trên /iot/login</option>
-                <option value="udp_flood">udp_flood — Hủy gói UDP tại ingress trước Sensor Queue</option>
-                <option value="fuzzing">fuzzing — Chặn bão 404 endpoint fuzzing</option>
-                <option value="injection">injection — Chặn payload SQLi/CMDi/LFI (403 WAF)</option>
-                <option value="http_flood">http_flood — Token-bucket giới hạn lũ HTTP L7</option>
-                <option value="generic">generic — Chặn mặc định đa mục đích</option>
+            <div class="field">
+              <label for="mit-family">Cách chặn khi gặp lại</label>
+              <select id="mit-family" class="input">
+                <option value="slowloris">Slowloris: cắt kết nối nửa mở</option>
+                <option value="slow_post">Slow POST: thu hồi luồng gửi body chậm</option>
+                <option value="bruteforce">Dò mật khẩu: trả 429 ở trang đăng nhập</option>
+                <option value="udp_flood">Ngập UDP: huỷ gói trước hàng đợi cảm biến</option>
+                <option value="fuzzing">Dò đường dẫn: chặn nguồn gây nhiều lỗi 404</option>
+                <option value="injection">Tiêm mã: chặn payload SQLi, CMDi, LFI</option>
+                <option value="http_flood">Ngập HTTP: giới hạn số yêu cầu</option>
+                <option value="generic">Chặn chung</option>
               </select>
             </div>
-            <button id="btn-label" class="btn btn-primary" type="button">1. Xác nhận Gán nhãn Sự cố</button>
+            <div class="actions"><button id="btn-label" class="btn" type="button">Gán nhãn</button></div>
+            <div id="label-note" role="alert"></div>
           </div>
+        </section>
 
-          <div class="card">
-            <div class="card-title">
-              <span>Bước 2: Cấu hình &amp; Huấn luyện lại PyTorch BotnetGAT tại Server</span>
-              <span class="badge cyan" id="retrain-running-badge">Sẵn sàng</span>
-            </div>
-            <div class="grid-3">
-              <div class="form-row">
-                <label for="inp-epochs">Số Epochs</label>
-                <input id="inp-epochs" type="number" min="3" max="40" value="15" class="form-control" />
+        <section class="card step" id="step-2" aria-labelledby="s2">
+          <div class="card-head"><h2 id="s2"><span class="step-no">2</span>Huấn luyện lại</h2><span data-role="state"></span></div>
+          <div class="stack">
+            <details>
+              <summary>Tham số huấn luyện</summary>
+              <div class="fields" style="margin-top:.5rem">
+                <div class="field"><label for="inp-epochs">Số epoch (3–40)</label><input id="inp-epochs" type="number" inputmode="numeric" min="3" max="40" value="15" class="input" /></div>
+                <div class="field"><label for="inp-blr">Tốc độ học phần thân</label><input id="inp-blr" type="number" inputmode="decimal" min="0" step="any" value="0.0003" class="input" /></div>
+                <div class="field"><label for="inp-hlr">Tốc độ học lớp cuối</label><input id="inp-hlr" type="number" inputmode="decimal" min="0" step="any" value="0.003" class="input" /></div>
               </div>
-              <div class="form-row">
-                <label for="inp-blr">Backbone LR</label>
-                <input id="inp-blr" type="number" step="0.0001" value="0.0003" class="form-control" />
-              </div>
-              <div class="form-row">
-                <label for="inp-hlr">Classifier Head LR</label>
-                <input id="inp-hlr" type="number" step="0.0005" value="0.003" class="form-control" />
-              </div>
-            </div>
-            <button id="btn-retrain" class="btn btn-purple" type="button">2. Bắt đầu Train lại Model (PyTorch Server Retrain)</button>
-            <div id="gate-banner" class="mt-16"></div>
+            </details>
+            <div class="actions"><button id="btn-retrain" class="btn" type="button">Huấn luyện lại</button></div>
+            <div id="retrain-note" role="alert"></div>
+            <div id="gate"></div>
           </div>
+        </section>
 
-          <div class="card">
-            <div class="card-title">
-              <span>Bước 3: Targeted Rollout (CHỈ Client Khỏe mạnh) &amp; Khôi phục Client bị nạn</span>
+        <section class="card step" id="step-3" aria-labelledby="s3">
+          <div class="card-head"><h2 id="s3"><span class="step-no">3</span>Triển khai cho client an toàn</h2><span data-role="state"></span></div>
+          <div class="stack">
+            <div class="field">
+              <label for="deploy-version">Phiên bản mô hình</label>
+              <select id="deploy-version" class="input"></select>
+              <span class="hint">Client đang bị cô lập sẽ được bỏ qua.</span>
             </div>
-            <div class="grid-2">
-              <div class="form-row">
-                <label for="deploy-version">Phiên bản Model triển khai</label>
-                <select id="deploy-version" class="form-control"></select>
-              </div>
-              <div class="form-row">
-                <label for="recover-client">Client bị cô lập cần khôi phục</label>
-                <select id="recover-client" class="form-control"></select>
-              </div>
-            </div>
-            <div class="flex-between">
-              <button id="btn-deploy" class="btn btn-green" type="button">3. Triển khai CHỈ Client HEALTHY (--only-healthy)</button>
-              <button id="btn-recover" class="btn btn-amber" type="button">4. Khôi phục Client bị nạn &amp; Đồng bộ Model</button>
-            </div>
-            <div id="deploy-output" class="mt-16"></div>
+            <div class="actions"><button id="btn-deploy" class="btn" type="button">Triển khai</button></div>
+            <div id="deploy-note" role="alert"></div>
+            <div id="deploy-result"></div>
           </div>
-        </div>
+        </section>
 
-        <!-- Right Column: Live PyTorch Convergence Chart & Epoch Table & PostgreSQL Run History -->
-        <div style="display:flex;flex-direction:column;gap:16px">
-          <div class="card">
-            <div class="card-title">
-              <span>Biểu đồ Hội tụ PyTorch Thời gian thực (Loss / Base 4-Cls Acc / New Class Acc)</span>
-              <span class="mono" id="chart-meta" style="color:#94a3b8">Chờ phiên train</span>
+        <section class="card step" id="step-4" aria-labelledby="s4">
+          <div class="card-head"><h2 id="s4"><span class="step-no">4</span>Khôi phục client bị cô lập</h2><span data-role="state"></span></div>
+          <div class="stack">
+            <div class="field">
+              <label for="recover-client">Client</label>
+              <select id="recover-client" class="input"></select>
+              <span class="hint">Client nhận mô hình mới nhất và tham gia lại hệ thống.</span>
             </div>
-            <div id="live-chart-wrap" class="svg-box" style="height:260px"></div>
-            <div class="flex-between" style="margin-top:8px;font-size:11.5px;color:#94a3b8">
-              <span><strong style="color:#22c55e">━━</strong> Base 4-Class Acc (Gate ≥ 95%)</span>
-              <span><strong style="color:#38bdf8">━━</strong> New Attack Class Acc (Gate ≥ 90%)</span>
-              <span><strong style="color:#f59e0b">╌╌</strong> Training Loss</span>
-            </div>
+            <div class="actions"><button id="btn-recover" class="btn" type="button">Khôi phục</button></div>
+            <div id="recover-note" role="alert"></div>
           </div>
+        </section>
+      </div>
 
-          <div class="card">
-            <div class="card-title"><span>Nhật ký Từng Epoch (Real-Time Stream)</span></div>
-            <div style="max-height:220px;overflow-y:auto">
-              <table>
-                <thead><tr><th>Epoch</th><th>Loss</th><th>Base 4-Cls Acc</th><th>New Class Acc</th><th>Overall Acc</th></tr></thead>
-                <tbody id="epoch-body"><tr><td colspan="5" class="empty-state">Chưa có epoch nào.</td></tr></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-title"><span>Lịch sử các Phiên Huấn luyện lại (PostgreSQL <code>retrain_runs</code>)</span></div>
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>Quá trình huấn luyện</h2><span class="muted small" id="chart-meta"></span></div>
+          <div id="charts" class="stack"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Số liệu từng epoch</h2></div>
+          <div class="scroll tall" tabindex="0" role="region" aria-label="Số liệu từng epoch, cuộn được">
             <table>
-              <thead><tr><th>Run</th><th>Sự cố</th><th>Model</th><th>Base 4-Cls</th><th>New Cls</th><th>Gate</th><th>SHA-256</th></tr></thead>
-              <tbody id="history-body"></tbody>
+              <thead><tr><th scope="col" class="num">Epoch</th><th scope="col" class="num">Loss</th><th scope="col" class="num">4 lớp gốc</th><th scope="col" class="num">Lớp mới</th><th scope="col" class="num">Toàn bộ</th></tr></thead>
+              <tbody id="epochs"></tbody>
             </table>
           </div>
-        </div>
-      </section>
-    </main>
-  </div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Các lần huấn luyện lại</h2></div>
+          <div class="scroll" tabindex="0" role="region" aria-label="Các lần huấn luyện lại, cuộn ngang được">
+            <table>
+              <thead><tr><th scope="col">Lần</th><th scope="col">Sự cố</th><th scope="col">Mô hình</th><th scope="col" class="num">4 lớp gốc</th><th scope="col" class="num">Lớp mới</th><th scope="col">Kiểm định</th></tr></thead>
+              <tbody id="runs"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <script src="/shared/ui.js"></script>
   <script src="/static/common.js"></script>
   <script>
-    TN5.mountShell("/retrain");
+    const { $, esc, morph, num, pct } = UI;
+    let st = null;
+    let live = { epochs: [], meta: null }; // phiên đang chạy, nhận qua WebSocket
+    let viewRun = null; // người dùng đang xem lại một lần cũ
+    let formKey = "";
+    let busy = "";
 
-    let stateData = null;
-    let liveEpochs = [];
-    let activeRunMeta = "";
+    const incident = () => ((st && st.incidents) || []).find((i) => i.incident_id === $("inc-select").value);
+    const fail = (id, title, error) => morph($(id), error ? UI.note("bad", `<strong>${title}</strong> ${esc(error)}`) : "");
+    const say = (text) => UI.announce(text);
 
-    function renderConvergenceSVG(epochs) {
-      const wrap = document.getElementById("live-chart-wrap");
-      if (!epochs || epochs.length === 0) {
-        wrap.innerHTML = `<div class="empty-state" style="padding-top:95px">Nhấn "Bắt đầu Train lại Model" (hoặc chạy <code>socctl retrain</code>) để xem đường cong hội tụ PyTorch theo từng epoch.</div>`;
-        return;
-      }
-      const W = 620, H = 250, padL = 44, padR = 44, padT = 18, padB = 30;
-      const plotW = W - padL - padR, plotH = H - padT - padB;
-      const maxEp = Math.max(2, ...epochs.map((e) => e.epoch));
-      const maxLoss = Math.max(1.2, ...epochs.map((e) => Number(e.loss || 0)));
-
-      const xPos = (ep) => padL + ((ep - 1) / Math.max(1, maxEp - 1)) * plotW;
-      const yAcc = (acc) => padT + (1 - Math.min(100, Math.max(0, acc)) / 100) * plotH;
-      const yLoss = (loss) => padT + (1 - Math.min(maxLoss, Math.max(0, loss)) / maxLoss) * plotH;
-
-      const basePts = epochs.map((e) => `${xPos(e.epoch).toFixed(1)},${yAcc(e.base_4cls_acc).toFixed(1)}`).join(" ");
-      const newPts = epochs.map((e) => `${xPos(e.epoch).toFixed(1)},${yAcc(e.new_cls_acc).toFixed(1)}`).join(" ");
-      const lossPts = epochs.map((e) => `${xPos(e.epoch).toFixed(1)},${yLoss(e.loss).toFixed(1)}`).join(" ");
-
-      const gridY = [0, 25, 50, 75, 95, 100].map((v) => {
-        const y = yAcc(v).toFixed(1);
-        const stroke = v === 95 ? "rgba(34,197,94,0.35)" : "#1e293b";
-        const dash = v === 95 ? 'stroke-dasharray="4 3"' : "";
-        return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${stroke}" ${dash}/>
-                <text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="10">${v}%</text>`;
-      }).join("");
-
-      wrap.innerHTML = `
-        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:100%">
-          ${gridY}
-          <polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" points="${lossPts}"/>
-          <polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="${basePts}"/>
-          <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${newPts}"/>
-          ${epochs.map((e) => `
-            <circle cx="${xPos(e.epoch).toFixed(1)}" cy="${yAcc(e.base_4cls_acc).toFixed(1)}" r="3" fill="#22c55e"/>
-            <circle cx="${xPos(e.epoch).toFixed(1)}" cy="${yAcc(e.new_cls_acc).toFixed(1)}" r="3" fill="#38bdf8"/>
-          `).join("")}
-          <text x="${W / 2}" y="${H - 6}" text-anchor="middle" fill="#94a3b8" font-size="11">Epoch (1 .. ${maxEp})</text>
-        </svg>`;
+    /* ---------- Biểu đồ ---------- */
+    function lineChart({ title, epochs, series, max, unit, gates = [], id }) {
+      const W = 560, H = 200, L = 44, R = 92, T = 12, B = 30;
+      const last = Math.max(2, ...epochs.map((e) => e.total_epochs || e.epoch));
+      const x = (e) => L + ((e - 1) / (last - 1)) * (W - L - R);
+      const y = (v) => T + (1 - Math.min(max, Math.max(0, v)) / max) * (H - T - B);
+      const ticks = [0, 0.25, 0.5, 0.75, 1].map((k) => k * max);
+      const fmt = (v) => (unit === "%" ? `${num(v, 2)}%` : num(v, 4));
+      const end = epochs[epochs.length - 1];
+      // Nhãn cuối đường: đẩy ra nếu hai đường kết thúc gần nhau
+      const labels = series.map((s) => ({ ...s, y: y(end[s.key]) })).sort((a, b) => a.y - b.y);
+      for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 15) labels[i].y = labels[i - 1].y + 15;
+      const band = (W - L - R) / (last - 1);
+      return `
+        <figure>
+          <figcaption style="margin-bottom:.375rem"><h3>${title}</h3></figcaption>
+          <div class="plot" tabindex="0" role="region" aria-label="${title}, cuộn ngang được">
+            <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${title}. Epoch ${end.epoch}: ${series.map((s) => `${s.name} ${fmt(end[s.key])}`).join(", ")}.">
+              ${ticks.map((v) => `<path d="M${L} ${y(v).toFixed(1)}H${W - R}" stroke="#24314b"/><text class="t-muted" x="${L - 8}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${unit === "%" ? `${num(v)}%` : num(v, 1)}</text>`).join("")}
+              ${gates.map((g) => `<path d="M${L} ${y(g.v).toFixed(1)}H${W - R}" stroke="#a5b3c9" stroke-dasharray="2 4"/>`).join("")}
+              <text class="t-muted" x="${L}" y="${H - 8}">Epoch 1</text><text class="t-muted" x="${W - R}" y="${H - 8}" text-anchor="end">${last}</text>
+              ${series
+                .map(
+                  (s) => `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} points="${epochs.map((e) => `${x(e.epoch).toFixed(1)},${y(e[s.key]).toFixed(1)}`).join(" ")}"/>
+                  <circle cx="${x(end.epoch).toFixed(1)}" cy="${y(end[s.key]).toFixed(1)}" r="4" fill="${s.color}" stroke="#0a101d" stroke-width="2"/>`
+                )
+                .join("")}
+              ${labels.map((l) => `<text x="${(x(end.epoch) + 10).toFixed(1)}" y="${(l.y + 4).toFixed(1)}">${l.name}</text>`).join("")}
+              ${epochs.map((e) => `<rect class="hit" x="${(x(e.epoch) - band / 2).toFixed(1)}" y="${T}" width="${band.toFixed(1)}" height="${H - T - B}" data-tip="Epoch ${e.epoch}\n${series.map((s) => `${s.name}: ${fmt(e[s.key])}`).join("\n")}"/>`).join("")}
+            </svg>
+          </div>
+        </figure>`;
     }
 
-    function renderEpochsTable(epochs) {
-      const tb = document.getElementById("epoch-body");
-      if (!epochs || epochs.length === 0) {
-        tb.innerHTML = `<tr><td colspan="5" class="empty-state">Chưa có epoch nào.</td></tr>`;
-        return;
-      }
-      tb.innerHTML = [...epochs].reverse().map((e) => `
-        <tr>
-          <td class="mono"><strong>Epoch ${String(e.epoch).padStart(2, "0")}</strong></td>
-          <td class="mono" style="color:#fde68a">${Number(e.loss).toFixed(4)}</td>
-          <td class="mono" style="color:${e.base_4cls_acc >= 95 ? '#86efac' : '#fca5a5'}"><strong>${Number(e.base_4cls_acc).toFixed(2)}%</strong></td>
-          <td class="mono" style="color:${e.new_cls_acc >= 90 ? '#38bdf8' : '#fca5a5'}"><strong>${Number(e.new_cls_acc).toFixed(2)}%</strong></td>
-          <td class="mono">${Number(e.overall_acc).toFixed(2)}%</td>
-        </tr>`).join("");
+    function paintTraining(epochs, meta) {
+      $("chart-meta").textContent = meta || "";
+      const eps = (epochs || []).filter((e) => e && e.epoch);
+      const dash = `<svg width="26" height="8" aria-hidden="true"><path d="M1 4h24" stroke="VAR" stroke-width="2.5" DASH/></svg>`;
+      morph(
+        $("charts"),
+        eps.length
+          ? lineChart({
+              title: "Accuracy trên tập kiểm định",
+              epochs: eps,
+              max: 100,
+              unit: "%",
+              gates: [{ v: 95 }, { v: 90 }],
+              series: [
+                { key: "base_4cls_acc", name: "4 lớp gốc", color: "#3987e5" },
+                { key: "new_cls_acc", name: "Lớp mới", color: "#d95926", dash: "6 4" },
+              ],
+            }) +
+              `<ul class="legend"><li>${dash.replace("VAR", "#3987e5").replace("DASH", "")}4 lớp gốc, cần từ 95%</li><li>${dash.replace("VAR", "#d95926").replace("DASH", 'stroke-dasharray="6 4"')}Lớp mới, cần từ 90%</li></ul>` +
+              lineChart({
+                title: "Loss khi huấn luyện",
+                epochs: eps,
+                max: Math.max(0.4, Math.ceil(Math.max(...eps.map((e) => Number(e.loss || 0))) * 5) / 5),
+                unit: "",
+                series: [{ key: "loss", name: "Loss", color: "#199e70" }],
+              })
+          : UI.empty("Chưa có số liệu", "Đường cong sẽ hiện theo từng epoch khi huấn luyện bắt đầu.")
+      );
+      morph(
+        $("epochs"),
+        eps.length
+          ? [...eps]
+              .reverse()
+              .map(
+                (e) => `<tr data-key="${e.epoch}"><td class="num">${e.epoch}</td><td class="num">${num(e.loss, 4)}</td><td class="num">${pct(e.base_4cls_acc, 2)}</td><td class="num">${pct(e.new_cls_acc, 2)}</td><td class="num">${pct(e.overall_acc, 2)}</td></tr>`
+              )
+              .join("")
+          : UI.emptyRow(5, "Chưa có epoch nào")
+      );
     }
 
-    function syncSelectedIncidentForm() {
-      if (!stateData) return;
-      const sel = document.getElementById("inc-select");
-      const inc = (stateData.incidents || []).find((x) => x.incident_id === sel.value);
-      const box = document.getElementById("inc-summary-box");
-      const badge = document.getElementById("inc-status-badge");
-      if (!inc) {
-        badge.textContent = "Trống";
-        box.innerHTML = `Chưa có sự cố chưa biết nào. Hãy bắn tấn công từ Kali Linux vào <code>client1 (:9001)</code>.`;
-        return;
-      }
-      badge.textContent = inc.status;
-      const rca = inc.rca_report || {};
-      const top = (inc.mitre_matches || [])[0] || {};
-      const pa = inc.privacy_audit || {};
-      box.innerHTML = `
-        <div><strong>${TN5.esc(inc.incident_id)}</strong> · Victim: <span style="color:#fca5a5">${TN5.esc(inc.client_id)} (${TN5.esc(inc.domain)})</span> · Trigger: <code>${TN5.esc(inc.trigger_type)}</code></div>
-        <div>Top MITRE: <strong style="color:#a78bfa">${TN5.esc(top.attack_name || "-")} [${TN5.esc(top.mitre_id || "-")}]</strong> (${((top.match_score || 0) * 100).toFixed(1)}%)</div>
-        <div>Privacy: <span style="color:#86efac">${Number(pa.edges_pruned_pct || 0).toFixed(1)}% benign edges pruned · 0 raw IPs · ${inc.num_anonymized_graphs} subgraphs</span></div>
-        <div>Nhãn hiện tại: <strong style="color:#38bdf8">${TN5.esc(inc.assigned_label || "(chưa gán)")}</strong></div>
-      `;
-      const nameInp = document.getElementById("label-name");
-      if (!nameInp.dataset.touched) {
-        nameInp.value = inc.assigned_label || rca.recommended_class_name || "";
-      }
-      const famSel = document.getElementById("mit-family");
-      if (inc.mitigation_family) famSel.value = inc.mitigation_family;
+    function gateNote(r) {
+      if (!r || r.gate_passed === null || r.gate_passed === undefined) return "";
+      const file = String(r.checkpoint_path || "").split(/[\\/]/).pop();
+      const merged = (r.merged_incident_ids || []).length > 1 ? `<p>Dùng mẫu của ${esc(r.merged_incident_ids.join(", "))}.</p>` : "";
+      return UI.note(
+        r.gate_passed ? "ok" : "bad",
+        `<p><strong>${r.gate_passed ? `Đạt kiểm định, đã tạo mô hình v${r.target_version}.` : "Không đạt kiểm định, mô hình mới bị loại."}</strong></p>
+         <p>4 lớp gốc ${pct(r.base_4cls_acc, 2)} (cần từ 95%). Lớp mới ${pct(r.new_cls_acc, 2)} (cần từ 90%).</p>${merged}
+         ${r.gate_passed ? "" : "<p>Thử tăng số epoch, hoặc thu thêm sự cố cùng loại rồi huấn luyện lại.</p>"}
+         <details><summary>Chi tiết tệp mô hình</summary><p class="small">${file ? `Tệp: <code>${esc(file)}</code><br>` : ""}SHA-256: <code>${esc(r.checkpoint_sha256 || "–")}</code></p></details>`
+      );
     }
 
-    function renderState(d) {
-      stateData = d;
-      const sel = document.getElementById("inc-select");
-      const prevInc = sel.value;
-      const incs = d.incidents || [];
-      sel.innerHTML = incs.length === 0
-        ? `<option value="">-- Chưa có sự cố --</option>`
-        : incs.map((i) => `<option value="${TN5.esc(i.incident_id)}">${TN5.esc(i.incident_id)} | ${TN5.esc(i.client_id)} | ${TN5.esc(i.trigger_type)} [${TN5.esc(i.status)}]</option>`).join("");
-      if (prevInc && incs.some((i) => i.incident_id === prevInc)) sel.value = prevInc;
-      syncSelectedIncidentForm();
-
-      const verSel = document.getElementById("deploy-version");
-      const mvs = [...(d.model_versions || [])].reverse();
-      verSel.innerHTML = mvs.map((m) => `<option value="${m.version}">Model v${m.version} (${(m.class_names || []).length} lớp: ${(m.class_names || []).join(", ")})</option>`).join("");
-
-      const recSel = document.getElementById("recover-client");
-      const isolated = (d.clients || []).filter((c) => c.status !== "HEALTHY");
-      const recTargets = isolated.length > 0 ? isolated : (d.clients || []);
-      recSel.innerHTML = recTargets.map((c) => `<option value="${TN5.esc(c.client_id)}">${TN5.esc(c.client_id)} (${TN5.esc(c.domain)}) [${TN5.esc(c.status)}]</option>`).join("");
-
-      document.getElementById("retrain-running-badge").textContent = d.retrain_in_progress ? "Đang huấn luyện..." : "Sẵn sàng";
-      document.getElementById("btn-retrain").disabled = d.retrain_in_progress || incs.length === 0;
-      document.getElementById("btn-label").disabled = incs.length === 0;
-
-      // Render PostgreSQL retrain run history
-      const runs = d.retrain_runs || [];
-      document.getElementById("history-body").innerHTML = runs.length === 0
-        ? `<tr><td colspan="7" class="empty-state">Chưa có phiên huấn luyện lại nào.</td></tr>`
-        : runs.map((r) => `
-          <tr style="cursor:pointer" onclick="viewRun(${r.id})">
-            <td class="mono">#${r.id}</td>
-            <td><strong>${TN5.esc(r.incident_id)}</strong></td>
-            <td class="mono">v${r.target_version} (${(r.class_names || []).length} cls)</td>
-            <td class="mono" style="color:#86efac">${Number(r.base_4cls_acc).toFixed(1)}%</td>
-            <td class="mono" style="color:#38bdf8">${Number(r.new_cls_acc).toFixed(1)}%</td>
-            <td><span class="badge ${r.gate_passed ? 'green' : r.status === 'RUNNING' ? 'amber' : 'red'}">${TN5.esc(r.status)}</span></td>
-            <td class="mono" style="color:#94a3b8">${TN5.esc((r.checkpoint_sha256 || "-").slice(0, 12))}</td>
-          </tr>`).join("");
-
-      if (d.live_progress && d.live_progress.epochs && d.live_progress.epochs.length > 0) {
-        liveEpochs = d.live_progress.epochs;
-        const lp = d.live_progress;
-        document.getElementById("chart-meta").textContent = `${lp.incident_id} -> v${lp.target_version} (${lp.status})`;
-        renderConvergenceSVG(liveEpochs);
-        renderEpochsTable(liveEpochs);
-        if (lp.result) {
-          renderGateBanner(lp.result);
-        } else if (lp.status === "RUNNING") {
-          document.getElementById("gate-banner").innerHTML = `
-            <div class="ro-banner" style="margin-bottom:0;background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.45);color:#bae6fd">
-              <strong>Đang huấn luyện PyTorch (${TN5.esc(lp.incident_id)} → v${lp.target_version}):</strong> Epoch ${liveEpochs.length}/${lp.epochs_planned || "?"}...
-            </div>`;
+    function paintRun() {
+      const runs = (st && st.retrain_runs) || [];
+      const lp = st && st.live_progress;
+      const running = !!(st && st.retrain_in_progress) || busy === "retrain";
+      if (viewRun !== null) {
+        const r = runs.find((x) => x.id === viewRun);
+        if (r) {
+          paintTraining(r.epochs, `Lần ${r.id}: ${r.incident_id}, mô hình v${r.target_version}`);
+          if (!running) morph($("gate"), gateNote(r));
         }
-      } else if (runs.length > 0 && liveEpochs.length === 0) {
-        viewRun(runs[0].id);
-      } else {
-        renderConvergenceSVG(liveEpochs);
+      }
+      if (running) {
+        const m = live.meta || lp || {};
+        const eps = live.epochs.length ? live.epochs : (lp && lp.epochs) || [];
+        const total = (eps[eps.length - 1] || {}).total_epochs || m.epochs_planned;
+        morph(
+          $("gate"),
+          UI.note("info", `<p><strong>Đang huấn luyện${m.target_version ? ` mô hình v${m.target_version}` : ""}.</strong> ${eps.length ? `Epoch ${eps.length}/${total || "?"}` : "Đang chuẩn bị dữ liệu…"}</p><progress aria-label="Tiến độ huấn luyện" ${total ? `max="${total}" value="${eps.length}"` : ""}></progress>`)
+        );
+        if (viewRun === null) paintTraining(eps, m.incident_id ? `${m.incident_id}, mô hình v${m.target_version}` : "");
+      } else if (viewRun === null) {
+        if (lp && (lp.epochs || []).length) {
+          paintTraining(lp.epochs, `${lp.incident_id}, mô hình v${lp.target_version}`);
+          morph($("gate"), gateNote(lp.result));
+        } else if (runs.length) {
+          const r = runs[0];
+          paintTraining(r.epochs, `Lần ${r.id}: ${r.incident_id}, mô hình v${r.target_version}`);
+          morph($("gate"), gateNote(r));
+        } else {
+          paintTraining([], "");
+          morph($("gate"), "");
+        }
+      }
+      morph(
+        $("runs"),
+        runs.length
+          ? runs
+              .map((r) => {
+                const on = viewRun === r.id;
+                const g = r.gate_passed ? UI.badge("ok", "Đạt") : r.status === "RUNNING" ? UI.badge("info", "Đang chạy") : UI.badge("bad", "Không đạt");
+                return `<tr data-key="${r.id}"${on ? ' aria-current="true"' : ""}>
+                  <td><button class="link-btn" type="button" data-do="view" data-run="${r.id}" aria-pressed="${on}">Lần ${r.id}</button></td>
+                  <td class="nowrap">${esc(r.incident_id)}</td><td class="nowrap">v${r.target_version} <span class="muted">(${(r.class_names || []).length} lớp)</span></td>
+                  <td class="num">${pct(r.base_4cls_acc)}</td><td class="num">${pct(r.new_cls_acc)}</td><td>${g}</td></tr>`;
+              })
+              .join("")
+          : UI.emptyRow(6, "Chưa huấn luyện lại lần nào")
+      );
+    }
+
+    /* ---------- Các bước ---------- */
+    const STEP = { OPEN: 1, ANALYZED: 1, LABELED: 2, RETRAINED: 3, DEPLOYED: 4, RESOLVED: 5 };
+
+    function paintSteps(inc) {
+      const now = inc ? STEP[inc.status] || 1 : 0;
+      const running = !!(st && st.retrain_in_progress) || busy === "retrain";
+      const btn = ["btn-label", "btn-retrain", "btn-deploy", "btn-recover"];
+      const idle = ["Gán nhãn", "Huấn luyện lại", "Triển khai", "Khôi phục"];
+      const doing = { label: "Đang lưu…", retrain: "Đang huấn luyện…", deploy: "Đang triển khai…", recover: "Đang khôi phục…" };
+      btn.forEach((id, i) => {
+        const n = i + 1;
+        const state = !now ? "" : n < now ? "done" : n === now ? "now" : "todo";
+        const card = $(`step-${n}`);
+        card.dataset.state = state;
+        morph(
+          card.querySelector("[data-role=state]"),
+          state === "done" ? UI.badge("ok", "Xong", true) : state === "now" ? UI.badge("info", "Bước tiếp theo") : ""
+        );
+        const b = $(id);
+        const key = id.slice(4);
+        const mine = busy === key || (key === "retrain" && running);
+        b.dataset.kind = state === "now" ? "primary" : "";
+        b.disabled = mine || (n === 1 && !inc) || (n === 2 && !inc) || (n === 3 && !$("deploy-version").value) || (n === 4 && !$("recover-client").value);
+        b.textContent = mine ? doing[key] : idle[i];
+      });
+    }
+
+    function syncForm(inc) {
+      // Chỉ nạp lại biểu mẫu khi đổi sự cố hoặc nhãn trên máy chủ đổi, để không ghi đè thứ người dùng đang chọn
+      const key = inc ? [inc.incident_id, inc.assigned_label, inc.label_mode, inc.mitigation_family].join("|") : "";
+      if (key === formKey) return;
+      formKey = key;
+      if (!inc) return;
+      const rca = inc.rca_report || {};
+      const merge = inc.label_mode === "MERGE_VARIANT";
+      $("label-mode").value = merge ? "MERGE_VARIANT" : "NEW_CLASS";
+      $("label-name").value = inc.assigned_label || rca.recommended_class_name || "";
+      if (merge) $("label-existing").value = inc.assigned_label;
+      const fam = inc.mitigation_family || rca.recommended_mitigation_family;
+      if (fam) $("mit-family").value = fam;
+      paintMode();
+      fail("label-note");
+    }
+    function paintMode() {
+      const merge = $("label-mode").value === "MERGE_VARIANT";
+      $("new-wrap").hidden = merge;
+      $("old-wrap").hidden = !merge;
+    }
+
+    function paintIncident() {
+      const inc = incident();
+      // Chưa có sự cố thì chưa có gì để gán nhãn
+      for (const id of ["label-mode", "label-name", "label-existing", "mit-family"]) $(id).disabled = !inc;
+      morph($("inc-status"), inc ? UI.statusBadge(UI.INCIDENT, inc.status) : "");
+      const top = inc && (inc.mitre_matches || [])[0];
+      const pa = (inc && inc.privacy_audit) || {};
+      morph(
+        $("inc-summary"),
+        inc
+          ? `<dl class="facts">
+              <div><dt>Nơi xảy ra</dt><dd>${esc(inc.client_id)}, ${esc(UI.domain(inc.domain))}</dd></div>
+              <div><dt>Dấu hiệu</dt><dd>${esc(UI.trigger(inc.trigger_type))}</dd></div>
+              <div><dt>Giống nhất</dt><dd>${top ? `${esc(UI.plain(top.attack_name))} (${pct(top.match_score * 100, 0)})` : "–"}</dd></div>
+              <div><dt>Mẫu nhận được</dt><dd>${Number(inc.num_anonymized_graphs || 0)} đồ thị, đã lược ${pct(pa.edges_pruned_pct || 0)} cạnh</dd></div>
+            </dl><p class="small" style="margin-top:.5rem"><a href="/incidents?id=${encodeURIComponent(inc.incident_id)}">Xem phân tích đầy đủ</a></p>`
+          : `<p class="muted">Chưa có sự cố nào cần xử lý. Khi một Edge Client gặp tấn công chưa biết, sự cố sẽ hiện ở đây.</p>`
+      );
+      syncForm(inc);
+      paintSteps(inc);
+    }
+
+    function render(d) {
+      st = d;
+      const incs = d.incidents || [];
+      const wait = incs.find((i) => i.status !== "RESOLVED") || incs[0];
+      UI.fillSelect(
+        $("inc-select"),
+        incs.length ? incs.map((i) => ({ value: i.incident_id, label: `${i.incident_id}, ${i.client_id}: ${(UI.INCIDENT[i.status] || {}).text || i.status}` })) : [{ value: "", label: "Chưa có sự cố" }],
+        $("inc-select").value && incs.some((i) => i.incident_id === $("inc-select").value) ? $("inc-select").value : wait ? wait.incident_id : ""
+      );
+      $("inc-select").disabled = incs.length === 0;
+      const inc = incident();
+      const classes = ((d.overview || {}).global_class_names || []).filter((c) => c !== "Normal");
+      UI.fillSelect($("label-existing"), classes.map((c) => ({ value: c, label: c })), classes[0]);
+      const mvs = [...(d.model_versions || [])].sort((a, b) => b.version - a.version);
+      UI.fillSelect($("deploy-version"), mvs.map((m, i) => ({ value: m.version, label: `v${m.version}${i ? "" : " (mới nhất)"}: ${(m.class_names || []).join(", ")}` })), mvs.length ? mvs[0].version : "");
+      const bad = (d.clients || []).filter((c) => c.status !== "HEALTHY");
+      const targets = bad.length ? bad : d.clients || [];
+      UI.fillSelect(
+        $("recover-client"),
+        targets.map((c) => ({ value: c.client_id, label: `${c.client_id}, ${UI.domain(c.domain)}: ${c.status === "AFFECTED_ISOLATED" ? "đang bị cô lập" : c.status === "HEALTHY" ? "an toàn" : "đang khôi phục"}` })),
+        inc && targets.some((c) => c.client_id === inc.client_id) ? inc.client_id : (targets[0] || {}).client_id
+      );
+      if (!d.retrain_in_progress && busy !== "retrain") live = { epochs: [], meta: null };
+      paintIncident();
+      paintRun();
+    }
+
+    TN5.mountShell("/retrain");
+    const load = UI.live("/api/retrain/state", 2000, render);
+
+    for (const id of ["inc-select", "deploy-version", "recover-client", "label-existing"])
+      $(id).addEventListener("change", (e) => {
+        e.target.dataset.touched = "1";
+        if (id === "inc-select") {
+          delete $("recover-client").dataset.touched;
+          if (st) render(st);
+        }
+      });
+    $("label-mode").addEventListener("change", paintMode);
+    $("label-name").addEventListener("input", () => {
+      $("label-name").removeAttribute("aria-invalid");
+      fail("label-note");
+    });
+
+    async function run(name, work) {
+      if (busy) return;
+      busy = name;
+      paintSteps(incident());
+      try {
+        await work();
+      } finally {
+        busy = "";
+        await load();
+        if (st) render(st);
       }
     }
 
-    function renderGateBanner(data) {
-      if (!data) return;
-      const mergedLine = (data.merged_incident_ids && data.merged_incident_ids.length > 1)
-        ? `<br/><strong>Gom mẫu đa miền:</strong> <span class="mono">${TN5.esc(data.merged_incident_ids.join(", "))}</span>`
-        : "";
-      document.getElementById("gate-banner").innerHTML = `
-        <div class="ro-banner" style="margin-bottom:0;background:${data.gate_passed ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.14)'};border-color:${data.gate_passed ? 'rgba(34,197,94,0.45)' : 'rgba(239,68,68,0.45)'};color:${data.gate_passed ? '#bbf7d0' : '#fecaca'}">
-          <strong>Validation Gate:</strong> ${TN5.esc(data.gate_details)}${mergedLine}<br/>
-          <span class="mono">Checkpoint: ${TN5.esc(data.checkpoint_path || "-")} | SHA-256: ${TN5.esc(data.checkpoint_sha256 || "-")}</span>
-        </div>`;
-    }
-
-    window.viewRun = (runId) => {
-      if (!stateData) return;
-      const r = (stateData.retrain_runs || []).find((x) => x.id === runId);
-      if (!r) return;
-      liveEpochs = r.epochs || [];
-      document.getElementById("chart-meta").textContent = `Run #${r.id} (${r.incident_id} -> v${r.target_version})`;
-      renderConvergenceSVG(liveEpochs);
-      renderEpochsTable(liveEpochs);
-      document.getElementById("gate-banner").innerHTML = `
-        <div class="ro-banner" style="margin-bottom:0;background:${r.gate_passed ? 'rgba(34,197,94,0.1)' : 'rgba(239,68,68,0.12)'};border-color:${r.gate_passed ? 'rgba(34,197,94,0.4)' : 'rgba(239,68,68,0.4)'};color:${r.gate_passed ? '#bbf7d0' : '#fecaca'}">
-          <strong>Validation Gate:</strong> ${TN5.esc(r.gate_details)}<br/>
-          <span class="mono">SHA-256: ${TN5.esc(r.checkpoint_sha256 || "-")}</span>
-        </div>`;
-    };
-
-    document.getElementById("inc-select").addEventListener("change", () => {
-      delete document.getElementById("label-name").dataset.touched;
-      syncSelectedIncidentForm();
-    });
-    document.getElementById("label-name").addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
-
-    document.getElementById("btn-label").addEventListener("click", async () => {
-      const incId = document.getElementById("inc-select").value;
-      if (!incId) return;
-      const mode = document.getElementById("label-mode").value;
-      const val = document.getElementById("label-name").value.trim();
-      const fam = document.getElementById("mit-family").value;
-      const body = mode === "MERGE_VARIANT"
-        ? { existing_class: val, mitigation_family: fam }
-        : { class_name: val, mitigation_family: fam };
-      const res = await fetch(`/api/retrain/incidents/${incId}/label`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) alert("Lỗi gán nhãn: " + (data.detail || JSON.stringify(data)));
-      await load();
-    });
-
-    document.getElementById("btn-retrain").addEventListener("click", async () => {
-      const incId = document.getElementById("inc-select").value;
-      if (!incId) return;
-      liveEpochs = [];
-      renderConvergenceSVG([]);
-      renderEpochsTable([]);
-      document.getElementById("btn-retrain").disabled = true;
-      document.getElementById("retrain-running-badge").textContent = "Đang huấn luyện PyTorch...";
-      const body = {
-        epochs: Number(document.getElementById("inp-epochs").value || 15),
-        backbone_lr: Number(document.getElementById("inp-blr").value || 0.0003),
-        head_lr: Number(document.getElementById("inp-hlr").value || 0.003),
-      };
-      const res = await fetch(`/api/retrain/incidents/${incId}/start`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        alert("Lỗi huấn luyện lại: " + (data.detail || JSON.stringify(data)));
-      } else {
-        renderGateBanner(data);
-      }
-      await load();
-    });
-
-    document.getElementById("btn-deploy").addEventListener("click", async () => {
-      const ver = Number(document.getElementById("deploy-version").value || 1);
-      const outEl = document.getElementById("deploy-output");
-      outEl.innerHTML = `<div style="color:#38bdf8;font-size:12px">Đang đẩy Model v${ver} chỉ xuống các Client HEALTHY + chạy Federated Evaluation...</div>`;
-      const res = await fetch("/api/retrain/deploy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ version: ver, only_healthy: true }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        outEl.innerHTML = `<div style="color:#fca5a5">${TN5.esc(data.detail || "Deploy failed")}</div>`;
+    $("btn-label").addEventListener("click", () => {
+      const inc = incident();
+      if (!inc) return;
+      const merge = $("label-mode").value === "MERGE_VARIANT";
+      const name = merge ? $("label-existing").value : $("label-name").value.trim();
+      if (!name) {
+        $("label-name").setAttribute("aria-invalid", "true");
+        fail("label-note", "Chưa có tên lớp.", "Nhập tên cho kiểu tấn công này, ví dụ Slowloris.");
+        $("label-name").focus();
         return;
       }
-      const closedNote = (data.closed_incident_ids && data.closed_incident_ids.length > 0)
-        ? `<div style="margin-top:8px;font-size:12px;color:#86efac">Đã đóng đồng bộ các sự cố cùng họ sang <strong>DEPLOYED</strong>: <span class="mono">${TN5.esc(data.closed_incident_ids.join(", "))}</span></div>`
-        : "";
-      outEl.innerHTML = `
-        <table>
-          <thead><tr><th>Hành động</th><th>Client</th><th>Model</th><th>FedEval Acc / F1</th><th>Ghi chú</th></tr></thead>
-          <tbody>
-            ${(data.outcomes || []).map((o) => `
-              <tr>
-                <td><span class="badge ${o.action === 'PUSH' ? 'green' : o.action === 'SKIP' ? 'amber' : 'red'}">${TN5.esc(o.action)}</span></td>
-                <td><strong>${TN5.esc(o.client_id)}</strong> (${TN5.esc(o.domain)})</td>
-                <td class="mono">v${o.model_version}</td>
-                <td class="mono">${o.fedeval_accuracy != null ? `${o.fedeval_accuracy}% / ${o.fedeval_macro_f1}%` : "-"}</td>
-                <td style="color:#94a3b8;font-size:11.5px">${TN5.esc(o.reason)}</td>
-              </tr>`).join("")}
-          </tbody>
-        </table>${closedNote}`;
-      await load();
+      run("label", async () => {
+        const r = await UI.post(`/api/retrain/incidents/${encodeURIComponent(inc.incident_id)}/label`, {
+          [merge ? "existing_class" : "class_name"]: name,
+          mitigation_family: $("mit-family").value,
+        });
+        fail("label-note", "Chưa gán được nhãn.", r.error);
+        if (r.ok) say(`Đã gán nhãn ${name}.`);
+      });
     });
 
-    document.getElementById("btn-recover").addEventListener("click", async () => {
-      const cid = document.getElementById("recover-client").value;
-      if (!cid) return;
-      const res = await fetch(`/api/retrain/recover/${cid}`, { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) alert("Lỗi khôi phục: " + (data.detail || JSON.stringify(data)));
-      else {
-        document.getElementById("deploy-output").innerHTML = `<div class="ro-banner" style="margin-bottom:0">Đã khôi phục <strong>${TN5.esc(data.client_id)}</strong> về <strong>HEALTHY</strong> và đồng bộ <strong>Model v${data.model_version}</strong>.</div>`;
+    $("btn-retrain").addEventListener("click", () => {
+      const inc = incident();
+      if (!inc) return;
+      const epochs = Number($("inp-epochs").value);
+      const blr = Number($("inp-blr").value);
+      const hlr = Number($("inp-hlr").value);
+      if (!(epochs >= 3 && epochs <= 40) || !(blr > 0) || !(hlr > 0)) {
+        document.querySelector("#step-2 details").open = true;
+        fail("retrain-note", "Tham số chưa hợp lệ.", "Số epoch từ 3 đến 40, tốc độ học phải lớn hơn 0.");
+        return;
       }
-      await load();
+      fail("retrain-note");
+      viewRun = null;
+      live = { epochs: [], meta: null };
+      run("retrain", async () => {
+        paintRun();
+        const r = await UI.post(`/api/retrain/incidents/${encodeURIComponent(inc.incident_id)}/start`, { epochs, backbone_lr: blr, head_lr: hlr });
+        fail("retrain-note", "Huấn luyện không chạy được.", r.error);
+      });
+    });
+
+    $("btn-deploy").addEventListener("click", () =>
+      run("deploy", async () => {
+        const version = Number($("deploy-version").value);
+        const r = await UI.post("/api/retrain/deploy", { version, only_healthy: true });
+        fail("deploy-note", "Chưa triển khai được.", r.error);
+        if (!r.ok) return;
+        delete $("deploy-version").dataset.touched;
+        const OUT = { PUSH: ["ok", "Đã nhận"], SKIP: ["warn", "Bỏ qua, đang cô lập"], FAILED: ["bad", "Thất bại"] };
+        const closed = r.data.closed_incident_ids || [];
+        const rows = r.data.outcomes || [];
+        morph(
+          $("deploy-result"),
+          `<div class="scroll" tabindex="0" role="region" aria-label="Kết quả triển khai"><table>
+            <thead><tr><th scope="col">Client</th><th scope="col">Kết quả</th><th scope="col">Mô hình</th><th scope="col" class="num">Accuracy</th><th scope="col" class="num">Macro F1</th></tr></thead>
+            <tbody>${rows
+              .map((o) => {
+                const [tone, text] = OUT[o.action] || ["", o.action];
+                return `<tr><td>${esc(o.client_id)} <span class="muted">${esc(UI.domain(o.domain))}</span></td><td>${UI.badge(tone, text)}${o.action === "FAILED" ? `<br><span class="small">${esc(o.reason)}</span>` : ""}</td><td>v${o.model_version}</td><td class="num">${o.fedeval_accuracy != null ? pct(o.fedeval_accuracy, 2) : "–"}</td><td class="num">${o.fedeval_macro_f1 != null ? pct(o.fedeval_macro_f1, 2) : "–"}</td></tr>`;
+              })
+              .join("")}</tbody></table></div>${closed.length ? `<p class="small muted" style="margin-top:.5rem">Đã chuyển sang bước khôi phục: ${esc(closed.join(", "))}.</p>` : ""}`
+        );
+        say(`Đã triển khai mô hình v${version} cho ${rows.filter((o) => o.action === "PUSH").length} client.`);
+      })
+    );
+
+    $("btn-recover").addEventListener("click", () =>
+      run("recover", async () => {
+        const r = await UI.post(`/api/retrain/recover/${encodeURIComponent($("recover-client").value)}`);
+        morph(
+          $("recover-note"),
+          r.ok
+            ? UI.note("ok", `<strong>${esc(r.data.client_id)} đã an toàn trở lại</strong> với mô hình v${esc(r.data.model_version)}.`)
+            : UI.note("bad", `<strong>Chưa khôi phục được.</strong> ${esc(r.error)}`)
+        );
+        if (r.ok) delete $("recover-client").dataset.touched;
+      })
+    );
+
+    UI.actions({
+      view: (d) => {
+        viewRun = viewRun === Number(d.run) ? null : Number(d.run);
+        paintRun();
+      },
     });
 
     TN5.onMessage((msg) => {
       if (msg.type === "retrain_started") {
-        liveEpochs = [];
-        document.getElementById("btn-retrain").disabled = true;
-        document.getElementById("retrain-running-badge").textContent = "Đang huấn luyện PyTorch (CLI/Web)...";
-        document.getElementById("chart-meta").textContent = `${msg.data.incident_id} -> v${msg.data.target_version} (RUNNING)`;
-        document.getElementById("gate-banner").innerHTML = `
-          <div class="ro-banner" style="margin-bottom:0;background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.45);color:#bae6fd">
-            <strong>Đang huấn luyện PyTorch (${TN5.esc(msg.data.incident_id)} → v${msg.data.target_version}):</strong> Khởi tạo dữ liệu Replay &amp; LwF...
-          </div>`;
-        renderConvergenceSVG([]);
-        renderEpochsTable([]);
+        viewRun = null;
+        live = { epochs: [], meta: msg.data };
+        if (st) st.retrain_in_progress = true;
+        paintSteps(incident());
+        paintRun();
+        say("Bắt đầu huấn luyện lại.");
       } else if (msg.type === "retrain_epoch") {
-        liveEpochs.push(msg.data);
-        document.getElementById("retrain-running-badge").textContent = `Đang chạy Epoch ${msg.data.epoch}/${msg.data.total_epochs}...`;
-        document.getElementById("chart-meta").textContent = `${msg.data.incident_id} -> v${msg.data.target_version} (Epoch ${msg.data.epoch}/${msg.data.total_epochs})`;
-        renderConvergenceSVG(liveEpochs);
-        renderEpochsTable(liveEpochs);
+        live.meta = live.meta || msg.data;
+        if (!live.epochs.some((e) => e.epoch === msg.data.epoch)) live.epochs.push(msg.data);
+        if (st) st.retrain_in_progress = true;
+        paintRun();
       } else if (msg.type === "retrain_complete") {
-        renderGateBanner(msg.data);
+        if (st) st.retrain_in_progress = false;
+        say(msg.data.gate_passed ? "Huấn luyện xong, mô hình đạt kiểm định." : "Huấn luyện xong, mô hình không đạt kiểm định.");
         load();
-      } else if (
-        msg.type === "incident_labeled" ||
-        msg.type === "incident_received" ||
-        msg.type === "deploy_complete" ||
-        msg.type === "client_recovered" ||
-        msg.type === "system_reset" ||
-        msg.type === "ws_reconnected"
-      ) {
-        if (msg.type === "incident_labeled") {
-          delete document.getElementById("label-name").dataset.touched;
-        }
-        load();
-      }
+      } else if (msg.type !== "overview") load();
     });
-
-    async function load() {
-      try {
-        const res = await fetch("/api/retrain/state", { cache: "no-store" });
-        if (res.ok) renderState(await res.json());
-      } catch (_) {}
-    }
-    load();
-    setInterval(load, 2000);
   </script>
 </body>
 </html>

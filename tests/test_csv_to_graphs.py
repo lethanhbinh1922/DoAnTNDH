@@ -147,7 +147,8 @@ def test_real_unsw_staged_graphs_and_xai_metrics():
     assert att_ms >= 0.0
 
     m = eval_subgraph_metrics(model, atk_graph, att_scores, target_cls=int(atk_graph.y.item()))
-    assert 0.0 <= m["fidelity_plus"] <= 1.0
+    assert -1.0 <= m["fidelity_plus"] <= 1.0
+    assert m["fidelity_minus"] <= m["fidelity_plus"]
     assert 0.0 <= m["sparsity"] <= 100.0
     assert m["hit_rate"] is not None
 

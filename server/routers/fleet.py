@@ -1,6 +1,7 @@
 """Router 1: Fleet Health, Edge Telemetry Heartbeats & Live Alert Stream (/fleet & /api/fleet)."""
 from __future__ import annotations
 
+import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -12,6 +13,7 @@ from shared.schemas import (
     AlertTelemetryEvent,
     ClientHeartbeatPayload,
     ClientRegistrationPayload,
+    ExplanationEvent,
     PrototypeBankPayload,
 )
 
@@ -93,6 +95,12 @@ async def fleet_unblock_client(client_id: str, req: UnblockClientRequest, reques
         return await st.unblock_client_mitigations(client_id, target=req.target)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/clients/explanation")
+async def ingest_explanation(payload: ExplanationEvent, request: Request):
+    st = request.app.state.server_state
+    return await asyncio.to_thread(st.ingest_explanation, payload)
 
 
 @router.post("/api/clients/alert")

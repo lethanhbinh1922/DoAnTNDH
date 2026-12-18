@@ -64,7 +64,7 @@ class XAISubgraphRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     client_id: Mapped[str] = mapped_column(String(64), ForeignKey("clients.client_id"), index=True)
     domain: Mapped[str] = mapped_column(String(64), nullable=False)
-    source_kind: Mapped[str] = mapped_column(String(32), default="LIVE")  # LIVE | BENCHMARK | INCIDENT
+    source_kind: Mapped[str] = mapped_column(String(32), default="LIVE")  # LIVE | BENCHMARK | INCIDENT | MODEL_UPDATE
     predicted_class: Mapped[str] = mapped_column(String(64), nullable=False)
     method: Mapped[str] = mapped_column(String(64), default="Attention_Rollout")
     fidelity_plus: Mapped[float] = mapped_column(Float, default=0.0)
@@ -173,6 +173,7 @@ class FLRoundRecordModel(Base):
     avg_loss: Mapped[float] = mapped_column(Float, default=0.0)
     global_acc: Mapped[float] = mapped_column(Float, default=0.0)
     macro_f1: Mapped[float] = mapped_column(Float, default=0.0)
+    per_class_recall: Mapped[Optional[Dict[str, float]]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

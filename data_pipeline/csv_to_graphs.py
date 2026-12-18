@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import random
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -63,6 +63,26 @@ def resolve_csv_path(csv_path: Optional[str | Path] = None) -> Path:
     raise FileNotFoundError(
         f"CSV dataset not found. Checked: {[str(c) for c in candidates]}"
     )
+
+
+def _portable_path(path: str | Path) -> str:
+    """Store paths relative to the project root so the manifest works on any machine."""
+    p = Path(path).resolve()
+    try:
+        return p.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def _resolve_manifest_path(value: str, staged_dir: Path) -> str:
+    """Turn a manifest path back into an absolute path (falls back to the file next to the manifest)."""
+    p = Path(value)
+    if not p.is_absolute():
+        p = PROJECT_ROOT / p
+    if p.exists():
+        return str(p)
+    sibling = Path(staged_dir) / PureWindowsPath(value).name
+    return str(sibling if sibling.exists() else p)
 
 
 def create_graph_from_window(
@@ -391,7 +411,7 @@ def prepare_data_pipeline(
         per_client_manifest[cid_str] = {
             "client_index": c_idx + 1,
             "domain": CLIENT_CONFIGS.get(cid_str, {}).get("domain", f"domain_{c_idx + 1}"),
-            "graph_file": str(client_file),
+            "graph_file": _portable_path(client_file),
             "filename": client_file.name,
             "sha256": file_sha,
             "total_graphs": len(client_graphs),
@@ -438,7 +458,7 @@ def prepare_data_pipeline(
         replay_eval = evaluate_model_on_graphs(model, server_replay_val, BASE_CLASS_NAMES)
         per_client_eval: Dict[str, Any] = {}
         for cid_str, info in per_client_manifest.items():
-            c_graphs = torch.load(info["graph_file"], weights_only=False)
+            c_graphs = torch.load(out_dir / info["filename"], weights_only=False)
             c_test = [g for g in c_graphs if getattr(g, "split", "test") == "test"]
             ev = evaluate_model_on_graphs(model, c_test, BASE_CLASS_NAMES)
             per_client_eval[cid_str] = {
@@ -447,7 +467,7 @@ def prepare_data_pipeline(
                 "num_graphs": ev["num_graphs"],
             }
         base_eval = {
-            "model_path": str(model_path),
+            "model_path": _portable_path(model_path),
             "model_sha256": ckpt_info["sha256"],
             "global_test": {
                 k: v for k, v in global_eval.items() if k != "classification_report"
@@ -466,7 +486,7 @@ def prepare_data_pipeline(
         )
 
     manifest: Dict[str, Any] = {
-        "csv_path": str(resolved_csv),
+        "csv_path": _portable_path(resolved_csv),
         "seed": seed,
         "num_clients": num_clients,
         "class_names": list(BASE_CLASS_NAMES),
@@ -480,7 +500,7 @@ def prepare_data_pipeline(
         "normal_feature_stats": normal_feature_stats,
         "clients": per_client_manifest,
         "server_base_replay": {
-            "path": str(replay_path),
+            "path": _portable_path(replay_path),
             "sha256": replay_sha,
             "train_graphs": len(server_replay_train),
             "val_graphs": len(server_replay_val),
@@ -490,12 +510,21 @@ def prepare_data_pipeline(
 
     manifest_path = out_dir / "dataset_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    manifest["manifest_path"] = str(manifest_path)
-    return manifest
+    resolved = load_dataset_manifest(out_dir) or manifest
+    resolved["manifest_path"] = str(manifest_path)
+    return resolved
 
 
 def load_dataset_manifest(staged_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
-    path = (staged_dir or STAGED_GRAPHS_DIR) / "dataset_manifest.json"
+    root = Path(staged_dir or STAGED_GRAPHS_DIR)
+    path = root / "dataset_manifest.json"
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for info in manifest.get("clients", {}).values():
+        if info.get("graph_file"):
+            info["graph_file"] = _resolve_manifest_path(info["graph_file"], root)
+    replay = manifest.get("server_base_replay") or {}
+    if replay.get("path"):
+        replay["path"] = _resolve_manifest_path(replay["path"], root)
+    return manifest

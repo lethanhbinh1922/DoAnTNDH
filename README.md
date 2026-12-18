@@ -7,7 +7,7 @@ Hệ thống giám sát và phòng thủ xâm nhập IoT đa miền chạy trên
 - **Subgraph-Only Privacy**: Dùng XAI cắt tỉa cạnh nội bộ bình thường theo `Sparsity`, băm IP bằng `HMAC-SHA256` (salt cục bộ tại Edge), 0 byte payload, cộng nhiễu DP nhẹ (`sigma=0.05`).
 - **Flower (`flwr`) gRPC 2 Chế độ (`:8080`)**: Chế độ 1 (`FedAvg` trên Client `HEALTHY`) & Chế độ 2 (Targeted Rollout + Local Federated Evaluation bỏ qua Client `AFFECTED_ISOLATED`).
 - **Lưu trữ quan hệ PostgreSQL 16 (Docker)** với 9 bảng qua SQLAlchemy 2.x + xuất báo cáo CSV/JSON (`socctl export-report`).
-- **Cloud Console 7 trang kiểu Microservice (`:8000`)**: 6 trang giám sát Read-Only (`/fleet`, `/xai`, `/privacy`, `/incidents`, `/fl`, `/benchmark`) + 1 trang điều hành huấn luyện lại (`/retrain`), tuyệt đối không có nút giả lập sự kiện.
+- **Cloud Console 7 trang (`:8000`)**: 6 trang theo dõi là Giám sát 3 miền (`/fleet`), Sự cố (`/incidents`), Giải thích XAI (`/xai`), Riêng tư (`/privacy`), Học liên kết (`/fl`), Đánh giá XAI (`/benchmark`), và 1 trang điều hành là Huấn luyện lại (`/retrain`). Không có nút giả lập tấn công. Cloud và Edge dùng chung bộ giao diện ở `shared/static/` (`ui.css`, `ui.js`).
 
 ---
 
@@ -25,6 +25,14 @@ Hệ thống giám sát và phòng thủ xâm nhập IoT đa miền chạy trên
 ---
 
 ## 2. Khởi chạy Hệ thống
+
+### Bước 0: Cài đặt (chỉ làm một lần, dùng Python 3.13)
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+Hai script trong `scripts\` tự dùng `.venv`. Nếu Windows chặn chạy script, gọi qua:
+`powershell -ExecutionPolicy Bypass -File .\scripts\start_all.ps1`
 
 ### Bước 1: Bật PostgreSQL 16 trên Docker
 Sao chép `.env.example` thành `.env` (chỉnh `DATABASE_URL` nếu bạn muốn trỏ tới container PostgreSQL sẵn có), hoặc chạy container mới:
@@ -53,7 +61,7 @@ docker compose up -d
 | :--- | :--- |
 | `socctl prepare-data --csv data/UNSW_2018_IoT_Botnet_Final_10_Best.csv --clients 3` | Đọc CSV, làm sạch, chuẩn hóa riêng từng Client, tạo 3×400 đồ thị + `server_base_replay.pt`, kiểm định `fed_gat_global_model_4cls.pth`. |
 | `socctl distribute-data` | Đẩy gói đồ thị xuống `client1`, `client2`, `client3`, xác minh SHA-256 & đồng bộ Base Prototypes 128 chiều. |
-| `socctl benchmark-xai --samples 12` | **[M10]** Đánh giá `Fidelity+/Fidelity-/Sparsity/HitRate` trên tập Test 4 lớp & so sánh độ trễ Edge vs Cloud, cập nhật lên `/benchmark` và `/xai`. |
+| `socctl benchmark-xai --samples 12` | **[M10]** Đánh giá `Fidelity+/Fidelity-/Sparsity/HitRate` trên tập Test 4 lớp & so sánh độ trễ Edge vs Cloud, cập nhật lên `/benchmark` và `/xai`. Mọi phương pháp giữ cùng 30% số cạnh và có dòng `Random` làm mốc. `Fidelity+` càng cao càng tốt, `Fidelity-` càng thấp càng tốt. |
 | `socctl clients` | Xem bảng trạng thái 3 Client (`HEALTHY` / `AFFECTED_ISOLATED`), phiên bản model và tài nguyên Gateway. |
 | `socctl incidents` | Liệt kê các báo cáo sự cố chưa biết (`INC-xxx`) đã nhận từ Edge Clients. |
 | `socctl inspect [INC_ID]` | Hiển thị RCA, Z-score 10 đặc trưng, kiểm toán `Subgraph-Only Privacy` và bảng đối chiếu MITRE ATT&CK. |
@@ -61,7 +69,7 @@ docker compose up -d
 | `socctl retrain [INC_ID] --epochs 15` | Huấn luyện lại `BotnetGAT` tại Server (stream từng epoch), chạy Validation Gate, xuất `models/global_model_v{N}.pth`. |
 | `socctl deploy --version <N> --only-healthy` | Targeted Rollout chỉ tới các Client `HEALTHY` (`[SKIP]` Client bị cô lập) kèm Local Federated Evaluation. |
 | `socctl recover <client_id>` | Khôi phục sạch dịch vụ Gateway của Client bị nạn về `HEALTHY` và đồng bộ lên bản vá mới nhất. |
-| `socctl fl-round --rounds 2` | **[Chế độ 1]** Chạy vòng Flower `FedAvg` chuẩn giữa các Client khỏe mạnh. |
+| `socctl fl-round --rounds 2` | **[Chế độ 1]** Chạy vòng Flower `FedAvg` chuẩn giữa các Client khỏe mạnh, in Recall từng lớp sau mỗi vòng. Xong phải chạy `socctl deploy` để các Client dùng mô hình mới. |
 | `socctl export-report --out reports` | Xuất bảng CSV & JSON từ PostgreSQL phục vụ báo cáo luận văn M10. |
 | `socctl reset` | Đưa toàn bộ Server, PostgreSQL và 3 Edge Clients về Base 4-Class `v1`. |
 
@@ -84,12 +92,18 @@ docker compose up -d
      - Đầu vào dị thường tới `/iot/query` hoặc `/iot/config` (`HTTP 500 Integrity Alert`)
      - Tải HTTP L7 vượt ngưỡng (`HTTP 503 Overloaded`)
    - Khi thỏa đồng thời điều kiện kép (Sự cố tài nguyên thật **AND** `Unknown_OOD`), `client1` tự chuyển `AFFECTED_ISOLATED` (từ chối mọi phiên FL train cục bộ) và gửi báo cáo `Subgraph-Only Privacy` về Server.
+   - **Giữ tấn công thêm khoảng 10 giây** sau khi `client1` bị cô lập: Edge gom tối đa 8 cửa sổ lưu lượng khác nhau (tối đa 8 giây) rồi mới gửi báo cáo, để mô hình học được nhiều giai đoạn của tấn công.
 5. **Phân tích, Huấn luyện lại & Tiêm phòng (Web `/retrain` hoặc CLI `socctl`):**
    - Thực hiện **Label → Retrain (`4 -> 5`) → Validation Gate PASSED → Targeted Rollout (`--only-healthy`)** đẩy bản vá chỉ xuống `client2` và `client3` (bỏ qua `client1`).
    - Nếu nhiều Client cùng gặp sự cố thuộc cùng một họ MITRE trước khi kịp vá (vd `INC-001` trên `client1` và `INC-002` trên `client2`), Server tự động **gom mẫu subgraph ẩn danh đa miền** khi Retrain và đóng đồng loạt sang `DEPLOYED` sau khi Deploy.
 6. **Xác minh Phòng thủ Chủ động trên `client2` (`:9002`) & `client3` (`:9003`):**
    - Lặp lại cùng mẫu lưu lượng bất thường đó sang `:9002` và `:9003`: cả hai nhận diện *In-Distribution*, kích hoạt **Surgical Active Mitigation** bảo vệ tài nguyên giúp `curl .../iot/status` tiếp tục trả **`200 OK`** và giữ trạng thái xanh `HEALTHY`.
 7. **Khôi phục `client1` & Xuất báo cáo:** Chạy `socctl recover client1` (hoặc nút Khôi phục tại `/retrain`) và `socctl export-report`.
+
+### Ghi chú cấu hình
+- **Thiết bị tin cậy (không bao giờ bị chặn):** `.1` và `.10`–`.16` trong mạng `10.0.x.` của mỗi Client. Thêm IP khác bằng biến môi trường `TNVER5_TRUSTED_IPS` (cách nhau bằng dấu phẩy). Các IP nội bộ còn lại vẫn có thể bị chặn nếu tấn công.
+- **Giải thích bằng GNNExplainer:** chạy nền tại Edge cho mỗi cảnh báo gửi lên Server và sau mỗi lần cập nhật mô hình. Việc chặn dùng Attention Rollout (vài ms) nên không phải chờ.
+- **Dữ liệu chia sẻ khi `fl-round`:** Server gửi các subgraph tấn công mới **đã ẩn danh** cho các Client khác để FedAvg không quên lớp mới.
 
 ---
 
@@ -100,4 +114,5 @@ python -m pytest tests/test_csv_to_graphs.py -v
 python -m pytest tests/test_kali_attack_effects.py -v
 python -m pytest tests/test_v1_known_scapy_and_multidomain_merge.py -v
 python -m pytest tests/test_e2e_3clients_incident.py -v
+python -m pytest tests/test_demo_regressions.py -v
 ```

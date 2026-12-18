@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -90,6 +90,10 @@ class PrototypeEntry(BaseModel):
     cosine_radius: float
     behavior_centroid: List[float]
     behavior_radius: float
+    # Classes learned from incidents change over time (a Slowloris flow gets "longer" every second),
+    # so one sphere cannot cover them: distance = distance to the NEAREST of these centers.
+    # Empty for the base classes, which use behavior_centroid only.
+    behavior_centers: List[List[float]] = Field(default_factory=list)
     sample_count: int = 0
     energy_mean: float = 0.0
     energy_std: float = 1.0
@@ -306,6 +310,7 @@ class FLRoundRecord(BaseModel):
     avg_loss: float
     global_acc: float
     macro_f1: float
+    per_class_recall: Dict[str, float] = Field(default_factory=dict)  # % per class, all clients pooled
 
 
 class AlertTelemetryEvent(BaseModel):
@@ -318,8 +323,21 @@ class AlertTelemetryEvent(BaseModel):
     confidence: float = 0.0
     subgraph: Optional[AnonymizedSubgraph] = None
     privacy_audit: Optional[PrivacyAuditMetrics] = None
+    alert_uid: str = ""
     details: Dict[str, Any] = Field(default_factory=dict)
     timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class ExplanationEvent(BaseModel):
+    """GNNExplainer result, sent after the alert it belongs to (same alert_uid)."""
+
+    client_id: str
+    domain: str
+    source_kind: Literal["LIVE", "MODEL_UPDATE"]
+    predicted_class: str
+    model_version: int
+    alert_uid: str = ""
+    subgraph: AnonymizedSubgraph
 
 
 class ClientRegistrationPayload(BaseModel):
@@ -342,6 +360,7 @@ class ClientHeartbeatPayload(BaseModel):
     local_graph_count: int
     flower_connected: bool = False
     telemetry: GatewayTelemetry
+    status_seq: int = 0  # increases on every status change; lets the Server ignore stale heartbeats
     timestamp: str = Field(default_factory=utc_now_iso)
 
 

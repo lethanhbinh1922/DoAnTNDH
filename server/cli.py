@@ -13,7 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from data_pipeline.csv_to_graphs import prepare_data_pipeline
-from shared.config import DEFAULT_CSV_PATH, SERVER_PORT
+from shared.config import DEFAULT_CSV_PATH, GNN_EPOCHS, SERVER_PORT
 
 app = typer.Typer(
     name="socctl",
@@ -148,10 +148,10 @@ def distribute_data(server: Optional[str] = typer.Option(None, "--server")):
 def benchmark_xai(
     samples: int = typer.Option(12, "--samples", help="Known attack test graphs per client"),
     edge_threads: int = typer.Option(1, "--edge-threads", help="CPU thread limit simulating Edge device"),
-    gnn_epochs: int = typer.Option(40, "--gnn-epochs", help="GNNExplainer optimization epochs"),
+    gnn_epochs: int = typer.Option(GNN_EPOCHS, "--gnn-epochs", help="GNNExplainer optimization epochs"),
     server: Optional[str] = typer.Option(None, "--server"),
 ):
-    """[M10 Benchmark] Evaluate Fidelity+/Fidelity-/Sparsity/HitRate & compare Edge vs Cloud XAI Latency."""
+    """[M10 Benchmark] Fidelity+ (higher is better), Fidelity- (lower is better), HitRate & Edge vs Cloud latency."""
     with console.status(
         f"[bold cyan]Running M10 XAI Benchmark across 3 Edge Clients ({samples} graphs/client, Edge={edge_threads}T vs Cloud)...[/]"
     ):
@@ -190,6 +190,10 @@ def benchmark_xai(
             f"{r['cloud_e2e_ms']:.1f}",
         )
     console.print(tbl)
+    console.print(
+        "[dim]Every method keeps the same share of edges. Fidelity+ higher = better, Fidelity- lower = better. "
+        "Random = control row.[/]"
+    )
     _hint("Open Cloud Console :8000/benchmark and :8000/xai to view live charts & per-domain subgraphs!")
 
 
@@ -554,6 +558,7 @@ def fl_round(
     tbl.add_column("Avg Loss", justify="right")
     tbl.add_column("FedEval Acc", justify="right", style="bold green")
     tbl.add_column("Macro F1", justify="right")
+    tbl.add_column("Recall per class")
 
     for r in res.get("rounds", []):
         tbl.add_row(
@@ -563,8 +568,10 @@ def fl_round(
             f"{r['avg_loss']:.4f}",
             f"{r['global_acc']:.2f}%",
             f"{r['macro_f1']:.2f}%",
+            "\n".join(f"{name}: {v:.1f}%" for name, v in r["per_class_recall"].items()),
         )
     console.print(tbl)
+    _hint(f"Clients still run the old model. Push it with: socctl deploy --version {res['new_version']} --only-healthy")
 
 
 @app.command("export-report")

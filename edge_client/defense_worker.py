@@ -5,21 +5,31 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Collection, Deque, Dict, List, Optional, Tuple
 
 import httpx
 import torch
 from torch_geometric.data import Data
 
+from edge_client.explain_worker import ExplainJob, ExplainWorker
 from edge_client.health_monitor import EdgeHealthMonitor
 from edge_client.iot_gateway import IoTGateway
 from edge_client.model_store import ThreadSafeModelStore
 from shared.anonymizer import SubgraphAnonymizer
+from shared.config import (
+    BASE_CLASS_NAMES,
+    INCIDENT_COLLECT_SECS,
+    INCIDENT_TARGET_WINDOWS,
+    INCIDENT_WINDOW_MAX_AGE_SECS,
+)
 from shared.flow_extractor import LiveFlowGraphExtractor
 from shared.schemas import (
     AlertTelemetryEvent,
     AnonymizedSubgraph,
+    GatewayTelemetry,
     IncidentReportPayload,
     OODContext,
     SerializedGraph,
@@ -37,6 +47,18 @@ from shared.xai_engine import (
 logger = logging.getLogger("tnver5.defense")
 
 
+EXPLANATION_VISIBLE_SECS = 30.0  # how long the Edge page keeps the last GNNExplainer view of an attack
+
+
+@dataclass(frozen=True)
+class _PendingIncident:
+    trigger_type: TriggerType
+    telemetry: GatewayTelemetry
+    ood_ctx: OODContext
+    status_seq: int
+    deadline: float
+
+
 class DefenseWorker:
     """Runs continuously on Edge Thread 1 without blocking Flower FL or Gateway I/O."""
 
@@ -51,6 +73,8 @@ class DefenseWorker:
         flow_extractor: LiveFlowGraphExtractor,
         anonymizer: SubgraphAnonymizer,
         on_local_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        trusted_ips: Collection[str] = (),
+        explain_worker: Optional[ExplainWorker] = None,
     ) -> None:
         self.client_id = client_id
         self.domain = domain
@@ -61,14 +85,18 @@ class DefenseWorker:
         self.flow_extractor = flow_extractor
         self.anonymizer = anonymizer
         self.on_local_event = on_local_event
+        self.trusted_ips = frozenset(trusted_ips)
+        self.explain_worker = explain_worker
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-        # Buffer of recent Unknown_OOD pruned subgraphs (5..10) ready for Incident Report
-        self._ood_graph_buffer: Deque[Tuple[Data, torch.Tensor, SerializedGraph]] = deque(maxlen=10)
+        # Recent Unknown_OOD windows (time, graph, edge scores, pruned anonymized subgraph)
+        self._ood_graph_buffer: Deque[Tuple[float, Data, torch.Tensor, SerializedGraph]] = deque(maxlen=10)
+        self._pending_incident: Optional[_PendingIncident] = None
         self._recent_detections: Deque[Dict[str, Any]] = deque(maxlen=80)
         self._latest_xai_subgraph: Optional[Dict[str, Any]] = None
+        self._latest_explanation: Optional[Dict[str, Any]] = None
         self._last_alert_push_ts: float = 0.0
 
     def start(self) -> None:
@@ -92,7 +120,19 @@ class DefenseWorker:
         return list(self._recent_detections)
 
     def get_latest_subgraph(self) -> Optional[Dict[str, Any]]:
-        return self._latest_xai_subgraph
+        """Newest alert, shown with the GNNExplainer view of the same attack when there is a recent one."""
+        latest, explained = self._latest_xai_subgraph, self._latest_explanation
+        if (
+            latest is not None
+            and explained is not None
+            and latest["predicted_class"] == explained["predicted_class"]
+            and time.time() - explained["received_ts"] < EXPLANATION_VISIBLE_SECS
+        ):
+            return {**latest, "subgraph": explained["subgraph"]}
+        return latest
+
+    def attach_explanation(self, explanation: Dict[str, Any]) -> None:
+        self._latest_explanation = {**explanation, "received_ts": time.time()}
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -107,11 +147,38 @@ class DefenseWorker:
                     telemetry
                 )
                 if triggered and trigger_type is not None and ood_ctx is not None:
-                    self._dispatch_incident_report(trigger_type, telemetry, ood_ctx)
+                    self._pending_incident = _PendingIncident(
+                        trigger_type,
+                        telemetry,
+                        ood_ctx,
+                        status_seq=self.health_monitor.status_with_seq()[1],
+                        deadline=time.time() + INCIDENT_COLLECT_SECS,
+                    )
+                self._dispatch_pending_incident()
             except Exception as exc:
                 logger.warning("[%s] Defense loop warning: %s", self.client_id, exc)
 
             self._stop_event.wait(0.25)
+
+    def _recent_ood_windows(self) -> List[Tuple[float, Data, torch.Tensor, SerializedGraph]]:
+        oldest = time.time() - INCIDENT_WINDOW_MAX_AGE_SECS
+        return [item for item in list(self._ood_graph_buffer) if item[0] >= oldest]
+
+    def _dispatch_pending_incident(self) -> None:
+        """Send the report once enough different attack windows were seen (or time ran out)."""
+        pending = self._pending_incident
+        if pending is None:
+            return
+        if self.health_monitor.status_with_seq()[1] != pending.status_seq:
+            self._pending_incident = None  # recover/reset happened meanwhile: the incident is over
+            return
+        if (
+            len(self._recent_ood_windows()) < INCIDENT_TARGET_WINDOWS
+            and time.time() < pending.deadline
+        ):
+            return
+        self._pending_incident = None
+        self._dispatch_incident_report(pending)
 
     def _process_graph(self, graph: Data) -> None:
         snap = self.model_store.get_snapshot()
@@ -119,10 +186,17 @@ class DefenseWorker:
             snap.model, graph, device=self.model_store.device
         )
 
+        alert_uid = uuid.uuid4().hex
+
         # Case 1: Unknown Out-of-Distribution traffic -> DO NOT auto-mitigate!
         # Record OOD + prune Subgraph-Only Privacy sample for potential Incident Report
         if ood_ctx.is_ood:
-            self.health_monitor.record_unknown_ood(ood_ctx)
+            self.health_monitor.record_unknown_ood(
+                ood_ctx,
+                needs_confirmation=pred_id >= len(BASE_CLASS_NAMES)
+                and confidence >= 0.55
+                and ood_ctx.cosine_distance <= ood_ctx.cosine_threshold,
+            )
             edge_scores, lat_ms = compute_attention_rollout(
                 snap.model, graph, device=self.model_store.device
             )
@@ -130,7 +204,7 @@ class DefenseWorker:
             ser_graph = self.anonymizer.serialize_pruned_graph(
                 pruned_sub, original_edge_count=graph.num_edges, add_dp_noise=True
             )
-            self._ood_graph_buffer.append((graph, edge_scores, ser_graph))
+            self._ood_graph_buffer.append((time.time(), graph, edge_scores, ser_graph))
 
             metrics = eval_subgraph_metrics(
                 snap.model, graph, edge_scores, target_cls=pred_id, device=self.model_store.device
@@ -185,24 +259,30 @@ class DefenseWorker:
             }
             self._recent_detections.appendleft(det)
             self._emit_local({"type": "detection", "data": det, "subgraph": self._latest_xai_subgraph})
-            self._maybe_post_alert(
+            sent = self._maybe_post_alert(
                 event_type="UNKNOWN_OOD",
                 predicted_class="Unknown_OOD",
+                alert_uid=alert_uid,
                 is_ood=True,
                 mitigated=False,
                 confidence=confidence,
                 subgraph=anon_sub_cloud,
                 details={"ood_reason": ood_ctx.ood_reason, "behavior_dist": ood_ctx.behavior_distance},
             )
+            if sent and self.explain_worker is not None:
+                self.explain_worker.submit_alert(
+                    ExplainJob(snap, graph, pred_id, "Unknown_OOD", confidence, "LIVE", alert_uid)
+                )
             return
 
         # Case 2: In-Distribution Known Attack (pred != Normal) -> Activate Surgical Active Mitigation!
         if pred_name != "Normal":
+            self.health_monitor.record_known_attack()
             edge_scores, lat_ms = compute_attention_rollout(
                 snap.model, graph, device=self.model_store.device
             )
             attacker_ips = extract_top_source_ips(
-                graph, edge_scores, top_k=2, exclude_prefixes=("10.0.",)
+                graph, edge_scores, top_k=2, trusted_ips=self.trusted_ips
             )
             mitigated = False
             explicit_fam = snap.mitigation_families.get(pred_name)
@@ -266,9 +346,10 @@ class DefenseWorker:
             }
             self._recent_detections.appendleft(det)
             self._emit_local({"type": "detection", "data": det, "subgraph": self._latest_xai_subgraph})
-            self._maybe_post_alert(
+            sent = self._maybe_post_alert(
                 event_type="MITIGATED" if mitigated else "KNOWN_ATTACK",
                 predicted_class=pred_name,
+                alert_uid=alert_uid,
                 is_ood=False,
                 mitigated=mitigated,
                 confidence=confidence,
@@ -279,6 +360,10 @@ class DefenseWorker:
                     "mode": self.gateway.mitigation_mode,
                 },
             )
+            if sent and self.explain_worker is not None:
+                self.explain_worker.submit_alert(
+                    ExplainJob(snap, graph, pred_id, pred_name, confidence, "LIVE", alert_uid)
+                )
             return
 
         # Case 3: Benign Normal traffic
@@ -295,32 +380,20 @@ class DefenseWorker:
         self._recent_detections.appendleft(det)
         self._emit_local({"type": "detection", "data": det})
 
-    def _dispatch_incident_report(
-        self,
-        trigger_type: TriggerType,
-        telemetry,
-        ood_ctx: OODContext,
-    ) -> None:
-        """Build Subgraph-Only Privacy IncidentReport (5-10 pruned anonymized graphs, 0 raw IPs)."""
+    def _dispatch_incident_report(self, pending: _PendingIncident) -> None:
+        """Build Subgraph-Only Privacy IncidentReport (up to 10 different pruned windows, 0 raw IPs)."""
+        trigger_type, telemetry, ood_ctx = pending.trigger_type, pending.telemetry, pending.ood_ctx
         snap = self.model_store.get_snapshot()
 
-        # Gather 5..10 pruned anonymized subgraphs from the OOD buffer
-        buffered = list(self._ood_graph_buffer)
-        if not buffered:
-            # Flush whatever is in the extractor right now
-            g_fallback = self.flow_extractor.pop_graph()
-            if g_fallback is not None and g_fallback.num_edges > 0:
-                sc, _ = compute_attention_rollout(snap.model, g_fallback, device=self.model_store.device)
-                pruned, _ = extract_important_subgraph(g_fallback, sc)
-                ser = self.anonymizer.serialize_pruned_graph(
-                    pruned, original_edge_count=g_fallback.num_edges, add_dp_noise=True
-                )
-                buffered.append((g_fallback, sc, ser))
+        windows = self._recent_ood_windows()
+        if not windows:
+            logger.error("[%s] Incident without any recent OOD window: nothing to report", self.client_id)
+            return
 
-        # Run deep Hybrid XAI (GNNExplainer + Attention Rollout) on the most representative incident graph
-        rep_graph, rep_scores, _ = buffered[-1]
+        # Run deep Hybrid XAI (GNNExplainer + Attention Rollout) on the most recent attack window
+        rep_graph = windows[-1][1]
         hybrid_scores, lat_ms = compute_hybrid_xai(
-            snap.model, rep_graph, gnn_epochs=50, device=self.model_store.device
+            snap.model, rep_graph, device=self.model_store.device
         )
         metrics = eval_subgraph_metrics(
             snap.model,
@@ -356,16 +429,9 @@ class DefenseWorker:
             scaler_scale=self.flow_extractor.scaler_scale,
         )
 
-        # Ensure 5..10 serialized pruned subgraphs (re-sample with independent DP noise if buffer < 5)
-        serialized_list: List[SerializedGraph] = [item[2] for item in buffered[-10:]]
-        while len(serialized_list) < 6 and buffered:
-            g_src, sc_src, _ = buffered[len(serialized_list) % len(buffered)]
-            pruned_extra, _ = extract_important_subgraph(g_src, sc_src, threshold=0.40)
-            serialized_list.append(
-                self.anonymizer.serialize_pruned_graph(
-                    pruned_extra, original_edge_count=g_src.num_edges, add_dp_noise=True
-                )
-            )
+        # One entry per DIFFERENT window. Never pad with noisy copies of the same window: the model
+        # would then only learn the attack at the moment it was first seen.
+        serialized_list: List[SerializedGraph] = [item[3] for item in windows]
 
         privacy_audit = self.anonymizer.build_privacy_audit(
             serialized_list, transfer_type="SUBGRAPH_ONLY_INCIDENT"
@@ -379,7 +445,7 @@ class DefenseWorker:
             impact_telemetry=telemetry,
             ood_context=ood_ctx,
             anonymized_xai_subgraph=anon_sub,
-            anonymized_graphs=serialized_list[:10],
+            anonymized_graphs=serialized_list,
             privacy_audit=privacy_audit,
         )
 
@@ -401,6 +467,9 @@ class DefenseWorker:
             }
         )
 
+        if self.health_monitor.status_with_seq()[1] != pending.status_seq:
+            logger.info("[%s] Incident dropped: client was recovered/reset meanwhile", self.client_id)
+            return
         try:
             with httpx.Client(timeout=10.0, trust_env=False) as client:
                 resp = client.post(
@@ -426,10 +495,12 @@ class DefenseWorker:
         confidence: float,
         subgraph: AnonymizedSubgraph,
         details: Dict[str, Any],
-    ) -> None:
+        alert_uid: str,
+    ) -> bool:
+        """Send at most one alert every 1.2 s. Returns True if this alert was sent."""
         now = time.time()
         if (now - self._last_alert_push_ts) < 1.2:
-            return
+            return False
         self._last_alert_push_ts = now
         ev = AlertTelemetryEvent(
             client_id=self.client_id,
@@ -441,12 +512,14 @@ class DefenseWorker:
             confidence=round(confidence, 4),
             subgraph=subgraph,
             details=details,
+            alert_uid=alert_uid,
         )
         try:
             with httpx.Client(timeout=4.0, trust_env=False) as client:
                 client.post(f"{self.server_http_url}/api/clients/alert", json=ev.model_dump())
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("[%s] Alert not delivered: %s", self.client_id, exc)
+        return True
 
     def _emit_local(self, msg: Dict[str, Any]) -> None:
         if self.on_local_event:

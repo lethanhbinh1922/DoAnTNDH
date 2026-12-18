@@ -6,11 +6,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
+from sklearn.cluster import KMeans
 from torch_geometric.data import Data
 
 from shared.config import BASE_CLASS_NAMES, EDGE_DIM, EMBEDDING_DIM
 from shared.gat_model import BotnetGAT
 from shared.schemas import OODContext, PrototypeBankPayload, PrototypeEntry
+
+
+MAX_BEHAVIOR_CENTERS = 12
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -39,6 +43,11 @@ def _graph_behavior_vector(edge_attr: torch.Tensor) -> np.ndarray:
     top_idx = np.argsort(row_norms)[-top_k:]
     burst_v = arr[top_idx].mean(axis=0)
     return (0.4 * mean_v + 0.6 * burst_v).astype(np.float32)
+
+
+def _behavior_distance(beh: np.ndarray, proto: PrototypeEntry) -> float:
+    centers = np.array(proto.behavior_centers or [proto.behavior_centroid], dtype=np.float32)
+    return float(np.linalg.norm(centers - beh[None, :], axis=1).min())
 
 
 class DualSpaceOODEngine:
@@ -144,10 +153,17 @@ class DualSpaceOODEngine:
             beh_center = beh_mat.mean(axis=0)
 
             cos_dists = 1.0 - np.clip(emb_mat @ emb_center, -1.0, 1.0)
-            beh_dists = np.linalg.norm(beh_mat - beh_center[None, :], axis=1)
+            is_expanded_cls = cid >= len(BASE_CLASS_NAMES)
+            centers = beh_center[None, :]
+            if is_expanded_cls and len(beh_mat) >= MAX_BEHAVIOR_CENTERS:
+                centers = (
+                    KMeans(n_clusters=MAX_BEHAVIOR_CENTERS, n_init=4, random_state=0)
+                    .fit(beh_mat)
+                    .cluster_centers_
+                )
+            beh_dists = np.linalg.norm(beh_mat[:, None, :] - centers[None, :, :], axis=2).min(axis=1)
 
             # Adaptive radius: quantile * margin with sensible floors for small incident clusters
-            is_expanded_cls = cid >= len(BASE_CLASS_NAMES)
             min_cos_r = 0.30 if is_expanded_cls else 0.18
             min_beh_r = 2.80 if is_expanded_cls else 1.60
             # Keep base class behavioral radius bounded so high-state unknown attacks stay OOD
@@ -167,6 +183,7 @@ class DualSpaceOODEngine:
                 cosine_radius=round(cos_radius, 5),
                 behavior_centroid=beh_center.tolist(),
                 behavior_radius=round(beh_radius, 5),
+                behavior_centers=centers.tolist() if is_expanded_cls else [],
                 sample_count=len(embs),
                 energy_mean=float(e_arr.mean()),
                 energy_std=float(e_arr.std() + 1e-6),
@@ -207,7 +224,9 @@ class DualSpaceOODEngine:
             emb_spread = float(
                 np.max([1.0 - float(np.dot(e, merged_emb)) for e in emb_stack])
             )
-            beh_spread = float(
+            # (with several centers, all of them are kept below, so no extra slack is needed)
+            multi_center = any(e.behavior_centers for e in entries)
+            beh_spread = 0.0 if multi_center else float(
                 np.max([float(np.linalg.norm(b - merged_beh)) for b in beh_stack])
             )
 
@@ -226,6 +245,7 @@ class DualSpaceOODEngine:
                 cosine_radius=round(cos_r, 5),
                 behavior_centroid=merged_beh.tolist(),
                 behavior_radius=round(beh_r, 5),
+                behavior_centers=[c for e in entries for c in e.behavior_centers],
                 sample_count=int(total_n),
                 energy_mean=float(np.average([e.energy_mean for e in entries], weights=weights)),
                 energy_std=float(np.max([e.energy_std for e in entries])),
@@ -290,9 +310,8 @@ class DualSpaceOODEngine:
         per_cls_metrics: Dict[int, Tuple[float, float, PrototypeEntry]] = {}
         for cid, proto in self.prototypes.items():
             mu_emb = _l2_normalize(np.array(proto.embedding_centroid, dtype=np.float32))
-            mu_beh = np.array(proto.behavior_centroid, dtype=np.float32)
             d_cos = float(1.0 - np.clip(float(np.dot(emb_np, mu_emb)), -1.0, 1.0))
-            d_beh = float(np.linalg.norm(beh_np - mu_beh))
+            d_beh = _behavior_distance(beh_np, proto)
             per_cls_metrics[cid] = (d_cos, d_beh, proto)
             if d_beh < best_beh_dist:
                 best_beh_dist = d_beh

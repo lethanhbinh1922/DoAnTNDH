@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import random
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -17,104 +19,21 @@ from shared.anonymizer import deserialize_graph
 from shared.config import (
     BASE_CLASS_NAMES,
     BASE_MODEL_PATH,
-    EDGE_FEATURE_COLS,
     MODELS_DIR,
     SEED,
     STAGED_GRAPHS_DIR,
     VALIDATION_GATE_BASE_4CLS_MIN,
     VALIDATION_GATE_NEW_CLS_MIN,
 )
+from shared.graph_stitch import (
+    CLASS_PROTOTYPE_GRAPHS,
+    build_class_graphs,
+    split_train_val,
+    strip_to_core_data,
+)
 from shared.gat_model import BotnetGAT, load_model_checkpoint, save_model_checkpoint
 from shared.ood_engine import DualSpaceOODEngine
 from shared.schemas import RetrainEpochMetric, RetrainResult, SerializedGraph
-
-
-def _strip_to_core_data(g: Data) -> Data:
-    """Normalize PyG Data to uniform (x, edge_index, edge_attr, y) keys for safe batching."""
-    return Data(
-        x=g.x.detach().clone().float(),
-        edge_index=g.edge_index.detach().clone().long(),
-        edge_attr=g.edge_attr.detach().clone().float(),
-        y=g.y.detach().clone().long(),
-    )
-
-
-def _stitch_attack_subgraph_with_normal_bg(
-    atk_sub: Data,
-    normal_bg: Data,
-    label_id: int,
-    rng: np.random.Generator,
-    noise_std: float = 0.08,
-) -> Data:
-    """Reconstruct a full 35-48 edge training window by stitching an anonymized XAI attack subgraph
-    with a public Normal background graph from server_base_replay.pt.
-
-    This bridges Subgraph-Only Privacy (pruned attack edges from Edge) with full-window inference
-    on client2 and client3 without ever exporting client1's internal Normal topology!
-    """
-    n_bg_nodes = normal_bg.x.size(0)
-    n_atk_nodes = atk_sub.x.size(0)
-    bg_ei = normal_bg.edge_index.clone()
-    bg_ea = normal_bg.edge_attr.clone()
-
-    # Keep 18..28 benign background edges
-    n_bg_e = bg_ei.size(1)
-    keep_bg = min(n_bg_e, int(rng.integers(18, 29)))
-    if keep_bg < n_bg_e and keep_bg > 0:
-        idx_bg = torch.tensor(rng.choice(n_bg_e, size=keep_bg, replace=False), dtype=torch.long)
-        bg_ei = bg_ei[:, idx_bg]
-        bg_ea = bg_ea[idx_bg]
-
-    # Add mild feature-space augmentation to attack subgraph edges (8..20 edges)
-    atk_ei = atk_sub.edge_index.clone()
-    atk_ea = atk_sub.edge_attr.clone()
-    n_atk_e = atk_ei.size(1)
-    target_atk_e = int(rng.integers(max(6, min(10, n_atk_e)), max(12, min(22, n_atk_e * 2 + 1))))
-    if n_atk_e > 0:
-        idx_atk = torch.tensor(
-            rng.choice(n_atk_e, size=target_atk_e, replace=(target_atk_e > n_atk_e)),
-            dtype=torch.long,
-        )
-        atk_ei = atk_ei[:, idx_atk]
-        atk_ea = atk_ea[idx_atk] + torch.tensor(
-            rng.normal(0.0, noise_std, size=(target_atk_e, atk_ea.size(1))), dtype=torch.float32
-        )
-
-    # Connect attack subgraph's target hub (last node) onto a hub node in the Normal graph
-    # while creating distinct source node indices offset by n_bg_nodes
-    shifted_atk_ei = atk_ei + n_bg_nodes
-    combined_ei = torch.cat([bg_ei, shifted_atk_ei], dim=1)
-    combined_ea = torch.cat([bg_ea, atk_ea], dim=0)
-
-    # Recompute exact 4-dim node features consistently across the stitched graph
-    unique_nodes, relabeled = torch.unique(combined_ei, return_inverse=True)
-    new_ei = relabeled.view(2, -1)
-    total_nodes = int(unique_nodes.numel())
-    total_edges_f = float(new_ei.size(1))
-
-    srate_col = EDGE_FEATURE_COLS.index("srate")
-    drate_col = EDGE_FEATURE_COLS.index("drate")
-    ea_np = combined_ea.numpy()
-    ei_np = new_ei.numpy()
-
-    node_feats = np.zeros((total_nodes, 4), dtype=np.float32)
-    for n_idx in range(total_nodes):
-        sent_mask = ei_np[0] == n_idx
-        rcvd_mask = ei_np[1] == n_idx
-        node_feats[n_idx, 0] = float(sent_mask.sum()) / max(1.0, total_edges_f)
-        node_feats[n_idx, 1] = float(rcvd_mask.sum()) / max(1.0, total_edges_f)
-        node_feats[n_idx, 2] = float(ea_np[sent_mask, srate_col].mean()) if sent_mask.any() else 0.0
-        node_feats[n_idx, 3] = float(ea_np[rcvd_mask, drate_col].mean()) if rcvd_mask.any() else 0.0
-
-    node_feats += rng.normal(0.0, noise_std * 0.4, size=node_feats.shape).astype(np.float32)
-    x = torch.tensor(node_feats, dtype=torch.float32)
-
-    return Data(
-        x=x,
-        edge_index=new_ei,
-        edge_attr=combined_ea,
-        y=torch.tensor([label_id], dtype=torch.long),
-    )
 
 
 class ServerRetrainer:
@@ -150,6 +69,21 @@ class ServerRetrainer:
 
     def _save_incident_replay_store(self, store: Dict[int, Dict[str, List[Data]]]) -> None:
         torch.save(store, self.incident_replay_path)
+
+    def get_class_replay(self) -> Dict[str, Any]:
+        """Anonymized attack subgraphs of every class learned after v1 + a hash of the content."""
+        classes = {
+            str(cid): {"class_name": b["class_name"], "subgraphs": b["subgraphs"]}
+            for cid, b in sorted(self._load_incident_replay_store().items())
+            if b.get("subgraphs")
+        }
+        digest = hashlib.sha256(json.dumps(classes, sort_keys=True).encode("utf-8")).hexdigest()
+        return {"sha256": digest, "classes": classes}
+
+    def get_class_replay_graphs(self) -> List[Data]:
+        """Server-side graphs of the added classes, used to compute their prototypes."""
+        store = self._load_incident_replay_store()
+        return [strip_to_core_data(g) for b in store.values() for g in b["proto"]]
 
     def reset_store(self) -> None:
         if self.incident_replay_path.exists():
@@ -194,7 +128,6 @@ class ServerRetrainer:
             raise ValueError(f"Incident {incident_id} contains zero anonymized graphs for retraining.")
 
         torch.manual_seed(SEED + target_version)
-        rng = np.random.default_rng(SEED + target_version)
 
         model, ckpt_info = load_model_checkpoint(current_checkpoint_path, device=self.device)
         old_num_classes = int(model.classifier[4].out_features)
@@ -222,8 +155,8 @@ class ServerRetrainer:
 
         # Load public 4-class Base Replay + prior learned incident classes (uniform 4-key Data!)
         raw_base_train, raw_base_val = self._load_base_replay()
-        base_train = [_strip_to_core_data(g) for g in raw_base_train]
-        base_val = [_strip_to_core_data(g) for g in raw_base_val]
+        base_train = [strip_to_core_data(g) for g in raw_base_train]
+        base_val = [strip_to_core_data(g) for g in raw_base_val]
         normal_bg_pool = [g for g in base_train if int(g.y.item()) == 0]
         normal_val_pool = [g for g in base_val if int(g.y.item()) == 0]
         if not normal_bg_pool:
@@ -231,53 +164,40 @@ class ServerRetrainer:
 
         # Convert serialized pruned subgraphs -> PyG Data & stitch with public Normal background
         raw_subgraphs = [deserialize_graph(sg, label_id=target_cls_id) for sg in anonymized_graphs]
-        n_raw = len(raw_subgraphs)
-        val_split_idx = max(1, n_raw // 4)
-        # Ensure at least 1 graph in train and 1 in val
-        if n_raw >= 4:
-            sub_val_src = raw_subgraphs[:val_split_idx]
-            sub_train_src = raw_subgraphs[val_split_idx:]
-        else:
-            sub_train_src = raw_subgraphs
-            sub_val_src = raw_subgraphs
+        sub_train_src, sub_val_src = split_train_val(raw_subgraphs)
 
-        new_train_graphs: List[Data] = []
-        for i in range(56):
+        seed = SEED + target_version
+        new_train_graphs = build_class_graphs(sub_train_src, normal_bg_pool, target_cls_id, 56, seed)
+        # Also include a few lightly augmented pruned subgraphs directly for high recall
+        for i in range(12):
             src_sub = sub_train_src[i % len(sub_train_src)]
-            bg_g = normal_bg_pool[int(rng.integers(0, len(normal_bg_pool)))]
             new_train_graphs.append(
-                _stitch_attack_subgraph_with_normal_bg(
-                    src_sub, bg_g, label_id=target_cls_id, rng=rng, noise_std=0.07
-                )
-            )
-            # Also include a few lightly augmented pruned subgraphs directly for high recall
-            if i < 12:
-                g_direct = Data(
+                Data(
                     x=src_sub.x + torch.randn_like(src_sub.x) * 0.04,
                     edge_index=src_sub.edge_index.clone(),
                     edge_attr=src_sub.edge_attr + torch.randn_like(src_sub.edge_attr) * 0.06,
                     y=torch.tensor([target_cls_id], dtype=torch.long),
                 )
-                new_train_graphs.append(g_direct)
-
-        new_val_graphs: List[Data] = []
-        for i in range(20):
-            src_sub = sub_val_src[i % len(sub_val_src)]
-            bg_g = normal_val_pool[int(rng.integers(0, len(normal_val_pool)))]
-            new_val_graphs.append(
-                _stitch_attack_subgraph_with_normal_bg(
-                    src_sub, bg_g, label_id=target_cls_id, rng=rng, noise_std=0.09
-                )
             )
+        new_val_graphs = build_class_graphs(
+            sub_val_src, normal_val_pool, target_cls_id, 20, seed + 1, noise_std=0.09
+        )
+        # The prototypes describe which windows belong to the class, so they use ALL incident windows.
+        # The weights and the Validation Gate still use the separate train / validation windows above.
+        new_proto_graphs = build_class_graphs(
+            raw_subgraphs, normal_bg_pool, target_cls_id, CLASS_PROTOTYPE_GRAPHS, seed + 2
+        )
 
         # Combine Base 4-Class Replay + previously learned Incident Replay + New Class
         prior_store = self._load_incident_replay_store()
         prior_train: List[Data] = []
         prior_val: List[Data] = []
+        prior_proto: List[Data] = []
         for cid_k, bundle_k in prior_store.items():
             if int(cid_k) != target_cls_id and int(cid_k) < len(new_class_names):
-                prior_train.extend([_strip_to_core_data(g) for g in bundle_k.get("train", [])])
-                prior_val.extend([_strip_to_core_data(g) for g in bundle_k.get("val", [])])
+                prior_train.extend([strip_to_core_data(g) for g in bundle_k.get("train", [])])
+                prior_val.extend([strip_to_core_data(g) for g in bundle_k.get("val", [])])
+                prior_proto.extend([strip_to_core_data(g) for g in bundle_k["proto"]])
 
         train_dataset = list(base_train) + prior_train + new_train_graphs
         all_val_dataset = list(base_val) + prior_val + new_val_graphs
@@ -390,7 +310,7 @@ class ServerRetrainer:
 
         if gate_passed:
             # Recompute Global Class Prototype Bank across ALL K classes (Base + Prior + New)
-            proto_graphs = list(base_train) + prior_train + new_train_graphs
+            proto_graphs = list(base_train) + prior_proto + new_proto_graphs
             ood_engine = DualSpaceOODEngine(class_names=new_class_names, version=target_version)
             proto_payload = ood_engine.fit_from_graphs(
                 model=model,
@@ -421,8 +341,12 @@ class ServerRetrainer:
 
             # Persist new class stitched graphs into incident_replay_store.pt for future 5->6->K expansions
             prior_store[target_cls_id] = {
-                "train": new_train_graphs[:44],
-                "val": new_val_graphs[:16],
+                "train": new_train_graphs,
+                "val": new_val_graphs,
+                # Shared with clients for Mode 1 FedAvg (they stitch them with their own Normal traffic)
+                "class_name": assigned_label,
+                "proto": new_proto_graphs,
+                "subgraphs": [sg.model_dump() for sg in anonymized_graphs],
             }
             self._save_incident_replay_store(prior_store)
 

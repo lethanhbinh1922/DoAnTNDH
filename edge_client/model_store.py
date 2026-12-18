@@ -5,7 +5,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -61,12 +61,23 @@ class ThreadSafeModelStore:
     def class_names(self) -> List[str]:
         return list(self._snapshot.class_names)
 
-    def load_from_checkpoint(self, path: str | Path) -> ModelSnapshot:
+    def load_from_checkpoint(
+        self,
+        path: str | Path,
+        prototype_fn: Optional[Callable[[BotnetGAT, List[str], int], PrototypeBankPayload]] = None,
+    ) -> ModelSnapshot:
+        """Load a checkpoint and swap it in.
+
+        The base checkpoint has no prototypes, and without them the OOD engine never reports an
+        unknown attack. `prototype_fn` computes them BEFORE the swap, so there is no blind period.
+        """
         model, info = load_model_checkpoint(path, device=self.device)
         model.eval()
         class_names = list(info["class_names"])
         version = int(info["version"])
         proto_raw = info.get("prototypes")
+        if not proto_raw and prototype_fn is not None:
+            proto_raw = prototype_fn(model, class_names, version)
         if proto_raw:
             ood = DualSpaceOODEngine.from_payload(proto_raw)
         else:

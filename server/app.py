@@ -41,6 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelna
 logger = logging.getLogger("tnver5.server")
 
 SERVER_STATIC_DIR = Path(__file__).resolve().parent / "static"
+SHARED_STATIC_DIR = Path(__file__).resolve().parent.parent / "shared" / "static"
 
 
 def create_server_app(state: Optional[ServerState] = None) -> FastAPI:
@@ -70,7 +71,7 @@ def create_server_app(state: Optional[ServerState] = None) -> FastAPI:
     @app.middleware("http")
     async def disable_static_cache(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/static/") or request.url.path in (
+        if request.url.path.startswith(("/static/", "/shared/")) or request.url.path in (
             "/fleet",
             "/xai",
             "/privacy",
@@ -95,6 +96,7 @@ def create_server_app(state: Optional[ServerState] = None) -> FastAPI:
 
     if SERVER_STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(SERVER_STATIC_DIR)), name="static")
+    app.mount("/shared", StaticFiles(directory=str(SHARED_STATIC_DIR)), name="shared")
 
     # Shared overview API
     @app.get("/api/dashboard/state")

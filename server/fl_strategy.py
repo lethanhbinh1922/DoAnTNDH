@@ -11,7 +11,7 @@ import json
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import flwr as fl
 from flwr.common import (
@@ -31,10 +31,18 @@ from flwr.server.server import Server
 from flwr.server.strategy import FedAvg
 from flwr.server.superlink.fleet.grpc_bidi.grpc_server import start_grpc_server
 
+from torch_geometric.data import Data
+
 from server.client_registry import ClientRegistry
 from shared.config import FLOWER_HOST, FLOWER_PORT, MODELS_DIR
-from shared.gat_model import compute_weights_sha256, load_model_checkpoint, save_model_checkpoint
-from shared.schemas import ClientDeployOutcome, FLRoundRecord
+from shared.gat_model import (
+    BotnetGAT,
+    compute_weights_sha256,
+    load_model_checkpoint,
+    save_model_checkpoint,
+)
+from shared.ood_engine import DualSpaceOODEngine
+from shared.schemas import ClientDeployOutcome, FLRoundRecord, PrototypeBankPayload
 
 logger = logging.getLogger("tnver5.flower_server")
 
@@ -171,6 +179,8 @@ class PersistentFlowerCoordinator:
         mitigation_families: Dict[str, str],
         rounds: int = 2,
         local_epochs: int = 2,
+        class_replay_sha256: str = "",
+        fallback_class_graphs: Sequence[Data] = (),
     ) -> Tuple[List[FLRoundRecord], Optional[Path], Optional[str], int]:
         """Mode 1: Run Flower FedAvg rounds exclusively across HEALTHY connected clients."""
         with self._lock:
@@ -185,7 +195,7 @@ class PersistentFlowerCoordinator:
                     f"(Healthy in registry: {sorted(healthy_ids)}, Connected via Flower: {sorted(connected.keys())})"
                 )
 
-            model, ckpt_info = load_model_checkpoint(checkpoint_path, device="cpu")
+            model, _ = load_model_checkpoint(checkpoint_path, device="cpu")
             params = ndarrays_to_parameters(model.get_numpy_weights())
 
             criterion = TargetClientCriterion(set(eligible_ids), self._resolve_logical_id)
@@ -194,11 +204,14 @@ class PersistentFlowerCoordinator:
                 "lr": 0.0008,
                 "version": current_version,
                 "class_names_json": json.dumps(class_names),
+                "class_replay_sha256": class_replay_sha256,
             }
+            new_version = current_version + 1
             eval_cfg = {
                 "apply_update": False,
-                "version": current_version,
+                "version": new_version,
                 "class_names_json": json.dumps(class_names),
+                "report_recall": True,
             }
             strategy = DualModeStrategy(
                 criterion=criterion,
@@ -211,6 +224,7 @@ class PersistentFlowerCoordinator:
             fl_server.parameters = params
 
             records: List[FLRoundRecord] = []
+            local_prototypes: List[PrototypeBankPayload] = []
             for r_idx in range(1, rounds + 1):
                 fit_out = fl_server.fit_round(server_round=r_idx, timeout=60.0)
                 if fit_out is None or fit_out[0] is None:
@@ -224,7 +238,10 @@ class PersistentFlowerCoordinator:
                 avg_loss = sum(train_losses) / max(1, len(train_losses))
 
                 # Evaluate aggregated parameters across the same healthy clients
+                # (in the last round they also return prototypes computed with the final weights)
+                strategy._eval_config["return_prototypes"] = r_idx == rounds
                 eval_out = fl_server.evaluate_round(server_round=r_idx, timeout=60.0)
+                class_counts: Dict[int, List[int]] = {}
                 accs: List[float] = []
                 f1s: List[float] = []
                 participants: List[str] = []
@@ -235,6 +252,16 @@ class PersistentFlowerCoordinator:
                         f1s.append(float(eres.metrics.get("macro_f1", 0.0)))
                         if "client_id" in eres.metrics:
                             participants.append(str(eres.metrics["client_id"]))
+                        for cid, (ok, n) in json.loads(
+                            str(eres.metrics.get("per_class_counts_json", "{}"))
+                        ).items():
+                            total = class_counts.setdefault(int(cid), [0, 0])
+                            total[0] += ok
+                            total[1] += n
+                        if eres.metrics.get("prototypes_json"):
+                            local_prototypes.append(
+                                PrototypeBankPayload.model_validate_json(str(eres.metrics["prototypes_json"]))
+                            )
 
                 records.append(
                     FLRoundRecord(
@@ -245,24 +272,53 @@ class PersistentFlowerCoordinator:
                         avg_loss=round(avg_loss, 4),
                         global_acc=round(sum(accs) / max(1, len(accs)), 2),
                         macro_f1=round(sum(f1s) / max(1, len(f1s)), 2),
+                        per_class_recall={
+                            class_names[cid]: round(100.0 * ok / max(1, n), 2)
+                            for cid, (ok, n) in sorted(class_counts.items())
+                        },
                     )
                 )
 
             # Persist updated FedAvg checkpoint as next minor/global version
-            new_version = current_version + 1
             final_weights = parameters_to_ndarrays(fl_server.parameters)
             model.set_numpy_weights(final_weights)
+            prototypes = self._merge_prototypes(
+                model, local_prototypes, class_names, new_version, fallback_class_graphs
+            )
             out_ckpt = self.models_dir / f"global_model_v{new_version}.pth"
             sha = save_model_checkpoint(
                 model=model,
                 path=out_ckpt,
                 version=new_version,
                 class_names=class_names,
-                prototypes=ckpt_info.get("prototypes"),
+                prototypes=prototypes,
                 mitigation_families=mitigation_families,
                 metadata={"origin": "flower_fedavg", "rounds": rounds, "clients": eligible_ids},
             )
             return records, out_ckpt, sha, new_version
+
+    @staticmethod
+    def _merge_prototypes(
+        model: BotnetGAT,
+        local_prototypes: List[PrototypeBankPayload],
+        class_names: List[str],
+        version: int,
+        fallback_class_graphs: Sequence[Data],
+    ) -> Dict[str, Any]:
+        """Global prototypes for the NEW weights: merge what clients computed locally, and fill in any
+        class no client has graphs for from the Server's own replay graphs."""
+        payloads = list(local_prototypes)
+        covered = {p.class_id for bank in payloads for p in bank.prototypes}
+        missing = [g for g in fallback_class_graphs if int(g.y.item()) not in covered]
+        if missing:
+            payloads.append(
+                DualSpaceOODEngine().fit_from_graphs(model, missing, class_names, version=version)
+            )
+            covered.update(int(g.y.item()) for g in missing)
+        uncovered = [n for i, n in enumerate(class_names) if i not in covered]
+        if uncovered:
+            raise RuntimeError(f"Cannot compute prototypes for classes {uncovered}: no graphs available.")
+        return DualSpaceOODEngine.merge_payloads(payloads).to_dict()
 
     def push_rollout_via_flower(
         self,

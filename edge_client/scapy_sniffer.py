@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Collection, Deque, Dict, Optional, Tuple
 
 from shared.config import STATE_DDOS_SYN, STATE_DOS_SYN, STATE_RECON_SCAN
 from shared.flow_extractor import FlowRecord
@@ -40,6 +40,7 @@ class OptionalScapySniffer:
         flow_callback: Optional[Callable[[FlowRecord], None]] = None,
         iface: Optional[str] = None,
         window_secs: float = 3.0,
+        trusted_ips: Collection[str] = (),
     ) -> None:
         self.client_id = client_id
         self.gateway_ip = gateway_ip
@@ -47,6 +48,7 @@ class OptionalScapySniffer:
         self._flow_callback = flow_callback
         self.iface = iface
         self.window_secs = window_secs
+        self.trusted_ips = frozenset(trusted_ips)
 
         self._lock = threading.RLock()
         self._sniffer = None
@@ -200,7 +202,7 @@ class OptionalScapySniffer:
         """
         if int(dst_port) != self.gateway_port:
             return None
-        if src_ip.startswith("10.0."):
+        if src_ip in self.trusted_ips:
             return None
 
         ts = float(now if now is not None else time.time())

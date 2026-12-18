@@ -2,133 +2,129 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>TNver5 — M10 XAI Benchmark (Edge vs Cloud)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Đánh giá XAI – TNver5</title>
+  <link rel="stylesheet" href="/shared/ui.css" />
   <link rel="stylesheet" href="/static/layout.css" />
 </head>
 <body>
-  <aside id="sidebar" class="sidebar"></aside>
-  <div class="main-wrap">
-    <header id="topbar" class="topbar"></header>
-    <main class="content">
-      <div class="ro-banner">
-        <strong>M10 XAI EVALUATION &amp; EDGE-VS-CLOUD LATENCY LAB (READ-ONLY)</strong> — Số liệu thực nghiệm đánh giá <code>Fidelity+</code>, <code>Fidelity-</code>, <code>Sparsity</code>, <code>HitRate</code> trên tập Test UNSW 4 lớp &amp; so sánh thời gian sinh giải thích tại <strong>Edge (1-thread CPU, 0ms mạng)</strong> so với <strong>Cloud Compute</strong> và <strong>Cloud End-to-End</strong>. Chạy <code>socctl benchmark-xai</code> để cập nhật.
+  <main class="stack">
+    <div class="page-head">
+      <div>
+        <h1>Đánh giá XAI</h1>
+        <p class="muted">Lời giải thích có đáng tin không, và tạo ở Edge hay ở Cloud thì nhanh hơn.</p>
       </div>
-      <div class="page-header">
-        <div>
-          <h2>Đánh giá Độ tin cậy XAI &amp; So sánh Thời gian Sinh Giải thích Edge vs Cloud</h2>
-          <p>Đáp ứng trực tiếp yêu cầu thực hành số 4 &amp; số 5 của Đề tài 141 - M10</p>
-        </div>
-        <span class="badge cyan" id="batch-badge">Chưa có phiên benchmark</span>
+      <span class="muted small" id="batch"></span>
+    </div>
+    <section class="card">
+      <div class="card-head"><h2>Cách đọc số liệu</h2></div>
+      <dl class="facts" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))">
+        <div><dt>Fidelity+ (càng cao càng tốt)</dt><dd style="font-weight:400">Xác suất giảm bao nhiêu khi bỏ các cạnh quan trọng.</dd></div>
+        <div><dt>Fidelity− (càng thấp càng tốt)</dt><dd style="font-weight:400">Xác suất giảm bao nhiêu khi chỉ giữ các cạnh quan trọng.</dd></div>
+        <div><dt>Random</dt><dd style="font-weight:400">Chọn cạnh ngẫu nhiên, làm mốc so sánh. Mọi phương pháp giữ cùng tỷ lệ cạnh.</dd></div>
+      </dl>
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <h2>Thời gian tạo một lời giải thích</h2>
+        <p class="muted small">Đơn vị mili giây, càng thấp càng nhanh. Hai biểu đồ dùng thang đo khác nhau.</p>
       </div>
-
-      <section class="grid-2">
-        <div class="card">
-          <div class="card-title"><span>So sánh Thời gian Sinh Giải thích — GNNExplainer (ms)</span></div>
-          <div id="chart-gnn" class="svg-box" style="height:260px"></div>
+      <div class="stack">
+        <div id="legend"></div>
+        <div class="cols-2">
+          <div id="c-gnn"></div>
+          <div id="c-att"></div>
         </div>
-        <div class="card">
-          <div class="card-title"><span>So sánh Thời gian Sinh Giải thích — Attention Rollout (ms)</span></div>
-          <div id="chart-att" class="svg-box" style="height:260px"></div>
-        </div>
-      </section>
-
-      <section class="card mt-16">
-        <div class="card-title"><span>Bảng Số liệu Chi tiết XAI M10 Theo Từng Domain (PostgreSQL <code>xai_benchmarks</code>)</span></div>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Số liệu chi tiết</h2></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Số liệu chi tiết, cuộn ngang được">
         <table>
           <thead>
-            <tr>
-              <th>Client / Domain</th>
-              <th>Phương pháp XAI</th>
-              <th>Mẫu</th>
-              <th>Fidelity+</th>
-              <th>Fidelity-</th>
-              <th>Sparsity (%)</th>
-              <th>HitRate (%)</th>
-              <th>Edge 1T (ms)</th>
-              <th>Cloud Comp (ms)</th>
-              <th>Cloud E2E (ms)</th>
-            </tr>
+            <tr><th scope="col">Client</th><th scope="col">Phương pháp</th><th scope="col" class="num">Số mẫu</th><th scope="col" class="num">Fidelity+</th><th scope="col" class="num">Fidelity−</th><th scope="col" class="num">Sparsity</th><th scope="col" class="num">HitRate</th><th scope="col" class="num">Edge (ms)</th><th scope="col" class="num">Cloud tính (ms)</th><th scope="col" class="num">Cloud trọn vòng (ms)</th></tr>
           </thead>
-          <tbody id="bench-body"></tbody>
+          <tbody id="rows"></tbody>
         </table>
-      </section>
-    </main>
-  </div>
+      </div>
+    </section>
+  </main>
+  <script src="/shared/ui.js"></script>
   <script src="/static/common.js"></script>
   <script>
-    TN5.mountShell("/benchmark");
+    const { $, esc, morph, num, pct } = UI;
+    const SERIES = [
+      ["edge_latency_ms", "Tại Edge, 1 luồng CPU", "#3987e5"],
+      ["cloud_compute_ms", "Cloud, chỉ tính toán", "#d95926"],
+      ["cloud_e2e_ms", "Cloud, gồm cả truyền mạng", "#199e70"],
+    ];
+    const name = (m) => String(m).replaceAll("_", " ");
 
-    function renderGroupedBar(containerId, rows) {
-      const el = document.getElementById(containerId);
-      if (!rows || rows.length === 0) {
-        el.innerHTML = `<div class="empty-state" style="padding-top:95px">Chưa có dữ liệu. Chạy <code>socctl benchmark-xai --samples 12</code> trên Terminal Server.</div>`;
-        return;
-      }
-      const W = 540, H = 250, padL = 52, padR = 20, padT = 28, padB = 46;
-      const plotW = W - padL - padR, plotH = H - padT - padB;
-      const maxVal = Math.max(10, ...rows.flatMap((r) => [r.edge_latency_ms, r.cloud_compute_ms, r.cloud_e2e_ms])) * 1.15;
-      const groupW = plotW / rows.length;
-      const barW = Math.min(30, groupW * 0.24);
-
-      const bars = rows.map((r, idx) => {
-        const gx = padL + idx * groupW + groupW * 0.14;
-        const vals = [
-          { v: r.edge_latency_ms, c: "#f59e0b", lbl: "Edge" },
-          { v: r.cloud_compute_ms, c: "#38bdf8", lbl: "Cloud" },
-          { v: r.cloud_e2e_ms, c: "#a78bfa", lbl: "E2E" },
-        ];
-        return vals.map((item, j) => {
-          const h = (item.v / maxVal) * plotH;
-          const x = gx + j * (barW + 5);
-          const y = padT + plotH - h;
-          return `
-            <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${item.c}"/>
-            <text x="${(x + barW / 2).toFixed(1)}" y="${(y - 4).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-family="Consolas,monospace">${item.v.toFixed(1)}</text>`;
-        }).join("") + `
-          <text x="${(gx + barW * 1.5 + 5).toFixed(1)}" y="${H - 22}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">${TN5.esc(r.domain)}</text>
-          <text x="${(gx + barW * 1.5 + 5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${TN5.esc(r.client_id)}</text>`;
-      }).join("");
-
-      el.innerHTML = `
-        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:100%">
-          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#334155"/>
-          <g font-size="10" fill="#cbd5e1">
-            <rect x="${padL}" y="8" width="10" height="10" fill="#f59e0b" rx="2"/><text x="${padL + 14}" y="17">Edge (1T, 0ms net)</text>
-            <rect x="${padL + 135}" y="8" width="10" height="10" fill="#38bdf8" rx="2"/><text x="${padL + 149}" y="17">Cloud Compute</text>
-            <rect x="${padL + 255}" y="8" width="10" height="10" fill="#a78bfa" rx="2"/><text x="${padL + 269}" y="17">Cloud E2E (Net+Comp)</text>
-          </g>
-          ${bars}
-        </svg>`;
+    function bars(title, rows) {
+      if (!rows.length) return "";
+      const W = 540, H = 240, L = 44, R = 8, T = 20, B = 30;
+      const top = Math.max(...rows.flatMap((r) => SERIES.map(([k]) => Number(r[k]) || 0)), 1);
+      const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000].find((s) => top / s <= 5) || Math.ceil(top / 5);
+      const max = Math.ceil((top * 1.05) / step) * step;
+      const y = (v) => T + (1 - v / max) * (H - T - B);
+      const gw = (W - L - R) / rows.length;
+      const bw = Math.min(38, gw * 0.26);
+      const ticks = Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step);
+      return `
+        <figure>
+          <figcaption style="margin-bottom:.375rem"><h3>${title}</h3></figcaption>
+          <div class="plot" tabindex="0" role="region" aria-label="${title}, cuộn ngang được">
+            <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Thời gian của ${title} theo miền. Số liệu đầy đủ nằm trong bảng bên dưới.">
+              ${ticks.map((t) => `<path d="M${L} ${y(t).toFixed(1)}H${W - R}" stroke="#24314b"/><text class="t-muted" x="${L - 8}" y="${(y(t) + 4).toFixed(1)}" text-anchor="end">${t}</text>`).join("")}
+              ${rows
+                .map((r, i) => {
+                  const cx = L + gw * (i + 0.5);
+                  const x0 = cx - (bw * 3 + 4) / 2;
+                  return (
+                    SERIES.map(([k, label, color], j) => {
+                      const v = Number(r[k]) || 0;
+                      const x = x0 + j * (bw + 2);
+                      const h = Math.max(1, y(0) - y(v));
+                      const q = Math.min(4, h);
+                      return `<path d="M${x.toFixed(1)} ${y(0).toFixed(1)}v${(-(h - q)).toFixed(1)}q0 ${-q} ${q} ${-q}h${(bw - 2 * q).toFixed(1)}q${q} 0 ${q} ${q}v${(h - q).toFixed(1)}z" fill="${color}" data-tip="${num(v, 1)} ms\n${label}\n${esc(UI.domain(r.domain))}"/>
+                        <text x="${(x + bw / 2).toFixed(1)}" y="${(y(0) - h - 5).toFixed(1)}" text-anchor="middle">${num(v, v < 100 ? 1 : 0)}</text>`;
+                    }).join("") + `<text x="${cx.toFixed(1)}" y="${H - 9}" text-anchor="middle">${esc(UI.domain(r.domain))}</text>`
+                  );
+                })
+                .join("")}
+            </svg>
+          </div>
+        </figure>`;
     }
 
-    async function load() {
-      const res = await fetch("/api/benchmark/results");
-      if (!res.ok) return;
-      const d = await res.json();
-      document.getElementById("batch-badge").textContent = d.latest_batch_id ? `Batch: ${d.latest_batch_id}` : "Chưa có benchmark";
+    function render(d) {
       const rows = (d.latest_rows || []).slice().sort((a, b) => a.client_id.localeCompare(b.client_id));
-      renderGroupedBar("chart-gnn", rows.filter((r) => r.method === "GNNExplainer"));
-      renderGroupedBar("chart-att", rows.filter((r) => r.method === "Attention_Rollout"));
-
-      document.getElementById("bench-body").innerHTML = rows.length === 0
-        ? `<tr><td colspan="10" class="empty-state">Chưa có dữ liệu benchmark. Chạy <code>socctl benchmark-xai --samples 12</code>.</td></tr>`
-        : rows.map((r) => `
-          <tr>
-            <td><strong>${TN5.esc(r.client_id)}</strong> (${TN5.esc(r.domain)})</td>
-            <td><span class="badge ${r.method === 'GNNExplainer' ? 'purple' : 'cyan'}">${TN5.esc(r.method)}</span></td>
-            <td class="mono">${r.samples}</td>
-            <td class="mono" style="color:#86efac"><strong>${Number(r.fidelity_plus).toFixed(4)}</strong></td>
-            <td class="mono">${Number(r.fidelity_minus).toFixed(4)}</td>
-            <td class="mono">${Number(r.sparsity).toFixed(1)}%</td>
-            <td class="mono">${Number(r.hit_rate).toFixed(1)}%</td>
-            <td class="mono" style="color:#fde68a"><strong>${Number(r.edge_latency_ms).toFixed(1)}</strong></td>
-            <td class="mono" style="color:#38bdf8">${Number(r.cloud_compute_ms).toFixed(1)}</td>
-            <td class="mono" style="color:#a78bfa">${Number(r.cloud_e2e_ms).toFixed(1)}</td>
-          </tr>`).join("");
+      $("batch").textContent = d.latest_batch_id ? `Lần chạy ${d.latest_batch_id}` : "";
+      const none = UI.empty("Chưa có số liệu", "Chạy <code>socctl benchmark-xai --samples 12</code> trên máy chủ để đo.");
+      const of = (m) => rows.filter((r) => r.method === m);
+      $("legend").hidden = !rows.length;
+      morph($("legend"), `<ul class="legend">${SERIES.map(([, l, c]) => `<li><svg width="12" height="12" aria-hidden="true"><rect width="12" height="12" rx="3" fill="${c}"/></svg>${l}</li>`).join("")}</ul>`);
+      morph($("c-gnn"), rows.length ? bars("GNNExplainer", of("GNNExplainer")) : none);
+      morph($("c-att"), bars("Attention Rollout", of("Attention_Rollout")));
+      morph(
+        $("rows"),
+        rows.length
+          ? rows
+              .map((r, i) => {
+                const t = (k) => (r.method === "Random" ? "–" : num(r[k], 1));
+                return `<tr data-key="${esc(r.client_id)}|${esc(r.method)}">
+                  <td class="nowrap">${esc(r.client_id)} <span class="muted">${esc(UI.domain(r.domain))}</span></td>
+                  <td class="nowrap">${esc(name(r.method))}${r.method === "Random" ? ' <span class="muted">(mốc so sánh)</span>' : ""}</td>
+                  <td class="num">${r.samples}</td><td class="num">${num(r.fidelity_plus, 4)}</td><td class="num">${num(r.fidelity_minus, 4)}</td><td class="num">${pct(r.sparsity)}</td><td class="num">${pct(r.hit_rate)}</td>
+                  <td class="num">${t("edge_latency_ms")}</td><td class="num">${t("cloud_compute_ms")}</td><td class="num">${t("cloud_e2e_ms")}</td>
+                </tr>`;
+              })
+              .join("")
+          : UI.emptyRow(10, "Chưa có số liệu")
+      );
     }
-    load();
-    setInterval(load, 4000);
-    TN5.onMessage(() => load());
+    TN5.mountShell("/benchmark");
+    TN5.onMessage(UI.live("/api/benchmark/results", 4000, render));
   </script>
 </body>
 </html>

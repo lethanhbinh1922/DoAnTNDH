@@ -77,6 +77,7 @@ class BotnetGAT(nn.Module):
         edge_attr: Optional[torch.Tensor] = None,
         batch: Optional[torch.Tensor] = None,
         return_attention: bool = False,
+        edge_weight: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]]:
         if batch is None:
             batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
@@ -91,13 +92,18 @@ class BotnetGAT(nn.Module):
                 x.size(0), edge_emb.size(1), device=x.device, dtype=edge_emb.dtype
             )
             deg = torch.zeros(x.size(0), 1, device=x.device, dtype=edge_emb.dtype)
-            ones = torch.ones(edge_emb.size(0), 1, device=x.device, dtype=edge_emb.dtype)
+            # edge_weight is only used by GNNExplainer: weight 0 = as if the edge did not exist
+            if edge_weight is None:
+                ones = torch.ones(edge_emb.size(0), 1, device=x.device, dtype=edge_emb.dtype)
+            else:
+                ones = edge_weight.view(-1, 1)
+                edge_emb = edge_emb * ones
 
             node_edge_sum.index_add_(0, src, edge_emb)
             node_edge_sum.index_add_(0, dst, edge_emb)
             deg.index_add_(0, src, ones)
             deg.index_add_(0, dst, ones)
-            node_edge_mean = node_edge_sum / deg.clamp(min=1.0)
+            node_edge_mean = node_edge_sum / deg.clamp(min=1.0 if edge_weight is None else 1e-6)
         else:
             node_edge_mean = torch.zeros_like(node_emb)
 

@@ -43,6 +43,7 @@ from shared.config import (
     CLIENT_CONFIGS,
     FLOWER_HOST,
     FLOWER_PORT,
+    GNN_EPOCHS,
     MODELS_DIR,
     REPORTS_DIR,
     STAGED_GRAPHS_DIR,
@@ -54,6 +55,7 @@ from shared.schemas import (
     ClientHeartbeatPayload,
     ClientStatus,
     DeployResult,
+    ExplanationEvent,
     FLRoundRecord,
     GatewayTelemetry,
     IncidentReportPayload,
@@ -325,6 +327,21 @@ class ServerState:
         }
         self.ws.broadcast_from_thread("alert_event", out)
         return out
+
+    def ingest_explanation(self, event: ExplanationEvent) -> Dict[str, Any]:
+        """GNNExplainer result computed in the background on the Edge for an alert or a new model."""
+        entry = self.registry.record_domain_subgraph(
+            client_id=event.client_id,
+            domain=event.domain,
+            source_kind=event.source_kind,
+            predicted_class=event.predicted_class,
+            subgraph_dict=event.subgraph.model_dump(),
+        )
+        self.ws.broadcast_from_thread(
+            "explanation_ready",
+            {**entry, "alert_uid": event.alert_uid, "model_version": event.model_version},
+        )
+        return {"ok": True}
 
     # --- Mode 2: Incident Ingestion, RCA, Labeling, Retraining, Targeted Rollout ---
 
@@ -962,6 +979,7 @@ class ServerState:
                             local_graph_count=int(c_info.get("local_graph_count") or 0),
                             flower_connected=bool(c_info.get("flower_connected")),
                             telemetry=GatewayTelemetry.model_validate(tel_dict),
+                            status_seq=int(res.get("status_seq") or 0),
                         )
                     )
             except Exception as exc:
@@ -984,6 +1002,7 @@ class ServerState:
                 {"target_version": latest_mv.version},
                 timeout=35.0,
             )
+            self.registry.expect_status_seq(client_id, sync_res.get("status_seq"))
 
         self.registry.set_status(client_id, ClientStatus.HEALTHY)
         fe = sync_res.get("sync", {}).get("fedeval", {})
@@ -1025,8 +1044,32 @@ class ServerState:
 
     # --- Mode 1: Flower FedAvg Rounds ---
 
+    def share_class_replay(self, client_id: str = "") -> Dict[str, Any]:
+        """Give a client the anonymized subgraphs of the added classes and log what was shared."""
+        payload = self.retrainer.get_class_replay()
+        graphs = [g for c in payload["classes"].values() for g in c["subgraphs"]]
+        if graphs and client_id in CLIENT_CONFIGS:
+            with self.db.session() as s:
+                s.add(
+                    PrivacyAuditRecord(
+                        client_id=client_id,
+                        domain=str(CLIENT_CONFIGS[client_id]["domain"]),
+                        transfer_type="CLASS_REPLAY_TO_CLIENT",
+                        # These graphs were pruned when the incident arrived; nothing more is pruned here
+                        edges_original=sum(g["num_edges"] for g in graphs),
+                        edges_exported=sum(g["num_edges"] for g in graphs),
+                        edges_pruned_pct=0.0,
+                        dp_sigma=0.0,
+                        raw_ips_leaked=len(count_raw_ip_leaks(json.dumps(payload))),
+                        payload_bytes_leaked=0,
+                        notes=f"{len(graphs)} anonymized attack subgraphs sent to {client_id} for FedAvg",
+                    )
+                )
+        return payload
+
     def run_fl_rounds(self, rounds: int = 2, local_epochs: int = 2) -> Dict[str, Any]:
         latest_mv = self.get_latest_model_version()
+        class_replay = self.retrainer.get_class_replay()
         records, out_ckpt, sha, new_ver = self.flower.run_fedavg_rounds(
             checkpoint_path=Path(latest_mv.checkpoint_path),
             current_version=latest_mv.version,
@@ -1034,6 +1077,8 @@ class ServerState:
             mitigation_families=dict(latest_mv.mitigation_families or {}),
             rounds=rounds,
             local_epochs=local_epochs,
+            class_replay_sha256=class_replay["sha256"] if class_replay["classes"] else "",
+            fallback_class_graphs=self.retrainer.get_class_replay_graphs(),
         )
 
         with self.db.session() as s:
@@ -1058,6 +1103,7 @@ class ServerState:
                         avg_loss=rec.avg_loss,
                         global_acc=rec.global_acc,
                         macro_f1=rec.macro_f1,
+                        per_class_recall=rec.per_class_recall,
                     )
                 )
 
@@ -1072,7 +1118,7 @@ class ServerState:
     # --- M10 XAI Benchmark (Fidelity/Sparsity/HitRate + Edge vs Cloud Latency) ---
 
     async def run_xai_benchmark(
-        self, samples: int = 12, edge_threads: int = 1, gnn_epochs: int = 40
+        self, samples: int = 12, edge_threads: int = 1, gnn_epochs: int = GNN_EPOCHS
     ) -> XAIBenchmarkSummary:
         latest_mv = self.get_latest_model_version()
         cloud_model, _ = load_model_checkpoint(Path(latest_mv.checkpoint_path), device="cpu")
@@ -1118,13 +1164,14 @@ class ServerState:
             net_overhead_ms = round(14.0 + (per_graph_bytes * 8.0 / 10_000_000.0) * 1000.0, 2)
 
             summary_map = edge_res.get("summary", {})
-            for method_name in ("GNNExplainer", "Attention_Rollout"):
+            for method_name in ("GNNExplainer", "Attention_Rollout", "Random"):
                 m_stats = summary_map.get(method_name)
                 if not m_stats:
                     continue
 
+                is_control = method_name == "Random"  # no computation, so no latency to compare
                 cloud_lats: List[float] = []
-                for g_c in cloud_graphs:
+                for g_c in [] if is_control else cloud_graphs:
                     _, c_lat = await asyncio.to_thread(
                         benchmark_xai_with_threads,
                         cloud_model,
@@ -1136,8 +1183,8 @@ class ServerState:
                     cloud_lats.append(c_lat)
 
                 edge_lat = float(m_stats["edge_latency_ms"])
-                cloud_comp = round(float(np.mean(cloud_lats)), 2) if cloud_lats else round(edge_lat * 0.55, 2)
-                cloud_e2e = round(cloud_comp + net_overhead_ms, 2)
+                cloud_comp = round(float(np.mean(cloud_lats)), 2) if cloud_lats else 0.0
+                cloud_e2e = 0.0 if is_control else round(cloud_comp + net_overhead_ms, 2)
 
                 row = XAIBenchmarkRow(
                     client_id=cid,
@@ -1267,19 +1314,22 @@ class ServerState:
     # --- Full System Reset ---
 
     async def reset_system(self) -> Dict[str, Any]:
+        # Reset the clients FIRST: a client that is still AFFECTED_ISOLATED would otherwise send a
+        # heartbeat that re-locks its freshly cleared Server record.
+        client_results: Dict[str, Any] = {}
+        for cid in sorted(self.ws.edge_sockets.keys()):
+            try:
+                client_results[cid] = await self.ws.send_edge_command(cid, "reset", timeout=20.0)
+                self.registry.expect_status_seq(cid, client_results[cid].get("status_seq"))
+            except Exception as exc:
+                client_results[cid] = {"error": str(exc)}
+
         self._active_mode = "MODE_1_NORMAL_FL"
         self._live_retrain_progress = None
         self.retrainer.reset_store()
         self.db.clear_runtime_tables()
         self._ensure_base_model_version()
         self.registry.reset_all()
-
-        client_results: Dict[str, Any] = {}
-        for cid in sorted(self.ws.edge_sockets.keys()):
-            try:
-                client_results[cid] = await self.ws.send_edge_command(cid, "reset", timeout=20.0)
-            except Exception as exc:
-                client_results[cid] = {"error": str(exc)}
 
         await self.ws.broadcast_dashboard("system_reset", self.get_overview_state())
         return {"reset": True, "model_version": 1, "clients": client_results}

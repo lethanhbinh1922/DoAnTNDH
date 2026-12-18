@@ -1,14 +1,17 @@
 """Hybrid Graph XAI Engine (Attention Rollout + GNNExplainer + Subgraph-Only Privacy pruning)."""
 from __future__ import annotations
 
+import copy
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from torch_geometric.data import Data
-from torch_geometric.explain import Explainer, GNNExplainer
+import torch.nn.functional as F
+from torch_geometric.data import Batch, Data
+from torch_geometric.explain.algorithm.utils import set_masks
 
+from shared.config import BLOCK_MIN_DEVIATION, BLOCK_MIN_FLOWS, BLOCK_MIN_SHARE_OF_TOP, GNN_EPOCHS
 from shared.gat_model import BotnetGAT
 
 
@@ -96,43 +99,67 @@ def compute_attention_rollout(
 def compute_gnn_explainer(
     model: BotnetGAT,
     graph: Data,
-    epochs: int = 80,
-    lr: float = 0.01,
+    epochs: int = GNN_EPOCHS,
+    lr: float = 0.2,
     device: str | torch.device = "cpu",
+    num_masks: int = 4,
+    size_coeff: float = 0.1,
+    entropy_coeff: float = 1.0,
+    seed: int = 0,
 ) -> Tuple[torch.Tensor, float]:
-    """PyTorch Geometric GNNExplainer edge importance mask matching Doan.ipynb Cell 7."""
-    model.eval()
-    t0 = time.perf_counter()
-    x = graph.x.to(device)
-    ei = graph.edge_index.to(device)
-    ea = graph.edge_attr.to(device) if graph.edge_attr is not None else None
-    batch_vec = torch.zeros(x.size(0), dtype=torch.long, device=device)
+    """GNNExplainer edge mask (Ying et al., 2019) for the class the model predicts.
 
-    explainer = Explainer(
-        model=model,
-        algorithm=GNNExplainer(epochs=epochs, lr=lr),
-        explanation_type="model",
-        node_mask_type=None,
-        edge_mask_type="object",
-        model_config=dict(
-            mode="multiclass_classification",
-            task_level="graph",
-            return_type="raw",
-        ),
+    Edges reach the prediction through TWO paths in BotnetGAT: the edge encoder feeding the node
+    features, and the GATv2 messages. PyG's GNNExplainer only masks the second one, so information
+    leaks around the mask. Here one mask controls both paths.
+
+    The optimization starts from a random mask, so `num_masks` masks are optimized at once (as a
+    batch of identical graphs) and averaged, which makes the explanation repeatable.
+    """
+    t0 = time.perf_counter()
+    num_edges = graph.num_edges
+    if num_edges == 0:
+        return torch.zeros(0), 0.0
+
+    # Work on a private copy: set_masks() changes the model's layers, while the defense thread may be
+    # using the same model at the same time.
+    model = copy.deepcopy(model).to(device).eval().requires_grad_(False)
+    batch = Batch.from_data_list(
+        [Data(x=graph.x, edge_index=graph.edge_index, edge_attr=graph.edge_attr)] * num_masks
+    ).to(device)
+    with torch.no_grad():
+        target = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch).argmax(dim=-1)
+
+    generator = torch.Generator().manual_seed(seed)
+    mask = torch.nn.Parameter(
+        (torch.randn(num_masks * num_edges, generator=generator) * 0.1).to(device)
     )
-    explanation = explainer(x=x, edge_index=ei, edge_attr=ea, batch=batch_vec)
-    edge_mask = explanation.edge_mask.detach().cpu()
-    if edge_mask.numel() > 0:
-        min_s, max_s = edge_mask.min(), edge_mask.max()
-        edge_mask = (edge_mask - min_s) / (max_s - min_s + 1e-8)
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    return edge_mask, latency_ms
+    optimizer = torch.optim.Adam([mask], lr=lr)
+    for _ in range(epochs):
+        optimizer.zero_grad()
+        weight = mask.sigmoid()
+        set_masks(model, mask, batch.edge_index, apply_sigmoid=True)
+        emb = model.encode_graph(
+            batch.x, batch.edge_index, batch.edge_attr, batch.batch, edge_weight=weight
+        )
+        entropy = -weight * torch.log(weight + 1e-9) - (1 - weight) * torch.log(1 - weight + 1e-9)
+        loss = (
+            F.cross_entropy(model.classifier(emb), target, reduction="sum")
+            + size_coeff * weight.sum()
+            + entropy_coeff * entropy.mean() * num_masks
+        )
+        loss.backward()
+        optimizer.step()
+
+    scores = mask.detach().sigmoid().view(num_masks, num_edges).mean(dim=0).cpu()
+    scores = (scores - scores.min()) / (scores.max() - scores.min() + 1e-8)
+    return scores, (time.perf_counter() - t0) * 1000.0
 
 
 def compute_hybrid_xai(
     model: BotnetGAT,
     graph: Data,
-    gnn_epochs: int = 60,
+    gnn_epochs: int = GNN_EPOCHS,
     device: str | torch.device = "cpu",
 ) -> Tuple[torch.Tensor, float]:
     """Combine GNNExplainer (0.6) + Attention Rollout (0.4) for high-fidelity incident subgraphs."""
@@ -157,12 +184,23 @@ def eval_subgraph_metrics(
     target_cls: int,
     threshold: float = 0.5,
     device: str | torch.device = "cpu",
+    keep_ratio: Optional[float] = None,
 ) -> Dict[str, Optional[float]]:
-    """Exact Fidelity+, Fidelity-, Sparsity (%), HitRate (%) metrics from Doan.ipynb Cell 7."""
+    """Quality of an explanation, with p = probability of `target_cls`:
+
+    - fidelity_plus  = p(full graph) - p(graph WITHOUT the important edges); higher is better.
+    - fidelity_minus = p(full graph) - p(ONLY the important edges); lower is better.
+    - sparsity       = % of edges left out of the explanation.
+    - hit_rate       = % of the real attack edges that are in the explanation (needs graph.edge_y).
+
+    Important edges = score > threshold, or the top `keep_ratio` share. Always use the same keep_ratio
+    when comparing methods: all these metrics change with the number of edges kept.
+    """
     model.eval()
     num_edges = graph.num_edges
     if num_edges == 0 or edge_scores.numel() == 0:
         return {
+            "probability": 0.0,
             "fidelity_plus": 0.0,
             "fidelity_minus": 0.0,
             "sparsity": 0.0,
@@ -171,60 +209,44 @@ def eval_subgraph_metrics(
         }
 
     scores = edge_scores.to(device)
-    important_mask = scores > threshold
-    if important_mask.sum() == 0:
-        important_mask[scores.argmax()] = True
-    if important_mask.sum() == num_edges and num_edges > 1:
-        important_mask[scores.argmin()] = False
-
-    important_edges = important_mask.nonzero(as_tuple=True)[0]
-    sparsity = (1.0 - (len(important_edges) / float(num_edges))) * 100.0
+    if keep_ratio is not None:
+        important_mask = torch.zeros(num_edges, dtype=torch.bool, device=device)
+        important_mask[torch.topk(scores, k=max(1, round(keep_ratio * num_edges))).indices] = True
+    else:
+        important_mask = scores > threshold
+        if important_mask.sum() == 0:
+            important_mask[scores.argmax()] = True
+        if important_mask.sum() == num_edges and num_edges > 1:
+            important_mask[scores.argmin()] = False
 
     x = graph.x.to(device)
     ei = graph.edge_index.to(device)
     ea = graph.edge_attr.to(device) if graph.edge_attr is not None else None
-    batch_vec = torch.zeros(x.size(0), dtype=torch.long, device=device)
 
-    out_orig = model(x, ei, edge_attr=ea, batch=batch_vec)
-    safe_cls = min(target_cls, out_orig.size(-1) - 1)
-    prob_orig = torch.softmax(out_orig, dim=-1)[0, safe_cls].item()
+    def prob(edge_mask: torch.Tensor) -> float:
+        """Probability of the class on the subgraph made of these edges (isolated nodes removed)."""
+        if not bool(edge_mask.any()):
+            return 0.0
+        nodes, relabeled = torch.unique(ei[:, edge_mask], return_inverse=True)
+        out = model(x[nodes], relabeled.view(2, -1), edge_attr=ea[edge_mask] if ea is not None else None)
+        return float(torch.softmax(out, dim=-1)[0, min(target_cls, out.size(-1) - 1)])
 
-    # Evaluate sufficiency (Fidelity+) on the ACTUAL INDUCED explanation subgraph
-    # (pruning disconnected benign nodes so global_mean_pool measures the explanation subgraph itself!)
-    ei_imp = ei[:, important_mask]
-    ea_imp = ea[important_mask] if ea is not None else None
-    uniq_imp, relab_imp = torch.unique(ei_imp, return_inverse=True)
-    x_imp = x[uniq_imp]
-    batch_imp = torch.zeros(uniq_imp.numel(), dtype=torch.long, device=device)
-    out_only = model(x_imp, relab_imp.view(2, -1), edge_attr=ea_imp, batch=batch_imp)
-    fidelity_plus = torch.softmax(out_only, dim=-1)[0, safe_cls].item()
-
-    # Evaluate necessity (Fidelity- = prob_orig - prob_without_important) on remaining edges
-    keep_mask = ~important_mask
-    if keep_mask.sum() > 0:
-        ei_keep = ei[:, keep_mask]
-        ea_keep = ea[keep_mask] if ea is not None else None
-        uniq_keep, relab_keep = torch.unique(ei_keep, return_inverse=True)
-        batch_keep = torch.zeros(uniq_keep.numel(), dtype=torch.long, device=device)
-        out_drop = model(x[uniq_keep], relab_keep.view(2, -1), edge_attr=ea_keep, batch=batch_keep)
-        prob_drop = torch.softmax(out_drop, dim=-1)[0, safe_cls].item()
-    else:
-        prob_drop = 0.0
-    fidelity_minus = prob_orig - prob_drop
+    p_full = prob(torch.ones_like(important_mask))
+    num_important = int(important_mask.sum())
 
     hit_rate: Optional[float] = None
-    if hasattr(graph, "edge_y") and graph.edge_y is not None:
-        true_atk_edges = (graph.edge_y == 1).nonzero(as_tuple=True)[0].cpu().tolist()
-        if len(true_atk_edges) > 0:
-            hits = len(set(important_edges.cpu().tolist()) & set(true_atk_edges))
-            hit_rate = (hits / len(true_atk_edges)) * 100.0
+    if getattr(graph, "edge_y", None) is not None:
+        is_attack = graph.edge_y.to(device) == 1
+        if bool(is_attack.any()):
+            hit_rate = 100.0 * float((is_attack & important_mask).sum()) / float(is_attack.sum())
 
     return {
-        "fidelity_plus": round(float(fidelity_plus), 4),
-        "fidelity_minus": round(float(fidelity_minus), 4),
-        "sparsity": round(float(sparsity), 2),
-        "hit_rate": round(float(hit_rate), 2) if hit_rate is not None else None,
-        "important_edge_count": int(len(important_edges)),
+        "probability": round(p_full, 4),
+        "fidelity_plus": round(p_full - prob(~important_mask), 4),
+        "fidelity_minus": round(p_full - prob(important_mask), 4),
+        "sparsity": round(100.0 * (1.0 - num_important / num_edges), 2),
+        "hit_rate": round(hit_rate, 2) if hit_rate is not None else None,
+        "important_edge_count": num_important,
     }
 
 
@@ -291,39 +313,34 @@ def extract_important_subgraph(
 def extract_top_source_ips(
     graph: Data,
     edge_scores: torch.Tensor,
-    top_k: int = 3,
-    exclude_prefixes: Tuple[str, ...] = ("10.0.",),
+    top_k: int = 2,
+    trusted_ips: Collection[str] = (),
 ) -> List[str]:
-    """Identify local raw attacker source IP(s) BEFORE anonymization for Active Mitigation."""
+    """Return the raw IPs to block (runs on the Edge, BEFORE anonymization).
+
+    An IP is returned only if it is not a trusted device, sent at least BLOCK_MIN_FLOWS flows that
+    deviate clearly from Normal, and its score is close enough to the worst offender's score.
+    """
     if not hasattr(graph, "ip_list") or not graph.ip_list or graph.num_edges == 0:
         return []
 
-    scores = edge_scores.detach().cpu().numpy()
-    ei = graph.edge_index.detach().cpu().numpy()
-    # Boost score by edge feature deviation from fixed Normal baseline for crisp attribution
-    if graph.edge_attr is not None and graph.edge_attr.numel() > 0:
-        ea_np = graph.edge_attr.detach().cpu().numpy()
-        ref_np = NORMAL_STD_BASELINE.numpy()
-        if ea_np.shape[1] == ref_np.shape[0]:
-            norms = np.linalg.norm(ea_np - ref_np[None, :], axis=1)
-        else:
-            norms = np.linalg.norm(ea_np, axis=1)
-        norms = norms / (norms.max() + 1e-8)
-        weights = 0.5 * scores + 0.5 * norms
-    else:
-        weights = scores
+    deviation = torch.norm(graph.edge_attr.detach().cpu() - NORMAL_STD_BASELINE, dim=-1)
+    weights = 0.5 * edge_scores.detach().cpu() + 0.5 * deviation / (deviation.max() + 1e-8)
 
     ip_scores: Dict[str, float] = {}
-    for edge_idx in range(ei.shape[1]):
-        src_idx = int(ei[0, edge_idx])
-        if src_idx < len(graph.ip_list):
-            src_ip = str(graph.ip_list[src_idx])
-            if any(src_ip.startswith(pref) for pref in exclude_prefixes):
-                continue
-            ip_scores[src_ip] = ip_scores.get(src_ip, 0.0) + float(weights[edge_idx])
+    ip_flows: Dict[str, int] = {}
+    for edge_idx, src_idx in enumerate(graph.edge_index[0].tolist()):
+        src_ip = str(graph.ip_list[src_idx])
+        if src_ip in trusted_ips or float(deviation[edge_idx]) < BLOCK_MIN_DEVIATION:
+            continue
+        ip_scores[src_ip] = ip_scores.get(src_ip, 0.0) + float(weights[edge_idx])
+        ip_flows[src_ip] = ip_flows.get(src_ip, 0) + 1
 
+    if not ip_scores:
+        return []
+    cutoff = BLOCK_MIN_SHARE_OF_TOP * max(ip_scores.values())
     ranked = sorted(ip_scores.items(), key=lambda kv: kv[1], reverse=True)
-    return [ip for ip, _ in ranked[:top_k]]
+    return [ip for ip, sc in ranked if sc >= cutoff and ip_flows[ip] >= BLOCK_MIN_FLOWS][:top_k]
 
 
 def benchmark_xai_with_threads(
@@ -331,7 +348,7 @@ def benchmark_xai_with_threads(
     graph: Data,
     method: str,
     num_threads: int,
-    gnn_epochs: int = 60,
+    gnn_epochs: int = GNN_EPOCHS,
     device: str | torch.device = "cpu",
 ) -> Tuple[torch.Tensor, float]:
     """Run XAI method with controlled CPU thread budget (e.g. 1 thread Edge vs all threads Cloud)."""

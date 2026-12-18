@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +30,7 @@ class ClientRegistry:
         self._client_prototypes: Dict[str, PrototypeBankPayload] = {}
         self._global_prototypes: Optional[PrototypeBankPayload] = None
         self._latest_domain_subgraphs: Dict[str, Dict[str, Any]] = {}
+        self._min_status_seq: Dict[str, int] = {}
         self._seed_default_clients()
 
     def _seed_default_clients(self) -> None:
@@ -88,6 +90,7 @@ class ClientRegistry:
             rec.ui_port = payload.ui_port
             rec.gateway_port = payload.gateway_port
             rec.status = payload.status.value
+            self._min_status_seq.pop(payload.client_id, None)  # the client may have restarted
             rec.model_version = payload.model_version
             rec.class_names = list(payload.class_names or BASE_CLASS_NAMES)
             rec.local_graph_count = payload.local_graph_count
@@ -96,8 +99,16 @@ class ClientRegistry:
             self._clients[payload.client_id] = self._record_to_dict(rec)
             return self._clients[payload.client_id]
 
+    def expect_status_seq(self, client_id: str, seq: Optional[int]) -> None:
+        """After reset/recover, ignore heartbeats the client built before that command."""
+        if seq is not None:
+            with self._lock:
+                self._min_status_seq[client_id] = int(seq)
+
     def update_heartbeat(self, payload: ClientHeartbeatPayload) -> Dict[str, Any]:
         with self._lock, self.db.session() as s:
+            if payload.status_seq < self._min_status_seq.get(payload.client_id, 0):
+                return self._clients[payload.client_id]
             rec = s.get(ClientRecord, payload.client_id)
             if rec is None:
                 cfg = CLIENT_CONFIGS.get(payload.client_id, CLIENT_CONFIGS["client1"])
@@ -205,9 +216,22 @@ class ClientRegistry:
             "predicted_class": predicted_class,
             "subgraph": subgraph_dict,
             "timestamp": utc_now_iso(),
+            "recorded_ts": time.time(),
         }
         with self._lock:
-            self._latest_domain_subgraphs[client_id] = entry
+            current = self._latest_domain_subgraphs.get(client_id)
+            # While an attack continues, keep the detailed GNNExplainer view instead of flickering back
+            # to the quick rollout view of the next alert of the same class.
+            keep_current = (
+                current is not None
+                and current["subgraph"].get("method") == "GNNExplainer"
+                and current["source_kind"] == source_kind == "LIVE"
+                and current["predicted_class"] == predicted_class
+                and subgraph_dict.get("method") == "Attention_Rollout"
+                and time.time() - current["recorded_ts"] < 5.0
+            )
+            if not keep_current:
+                self._latest_domain_subgraphs[client_id] = entry
 
         with self.db.session() as s:
             s.add(
@@ -263,4 +287,4 @@ class ClientRegistry:
             self._global_prototypes = None
             self._latest_domain_subgraphs.clear()
             self._clients.clear()
-        self._seed_default_clients()
+            self._seed_default_clients()

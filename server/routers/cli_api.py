@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from shared.config import GNN_EPOCHS
 from shared.schemas import DeployRequest, FLRoundRequest, LabelIncidentRequest, RetrainRequest
 
 router = APIRouter(prefix="/api/cli", tags=["SOC CLI Control"])
@@ -23,7 +24,7 @@ class PrepareDataCLIRequest(BaseModel):
 class BenchmarkCLIRequest(BaseModel):
     samples: int = 12
     edge_threads: int = 1
-    gnn_epochs: int = 40
+    gnn_epochs: int = GNN_EPOCHS
 
 
 class ExportCLIRequest(BaseModel):

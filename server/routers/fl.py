@@ -29,6 +29,7 @@ async def get_fl_state(request: Request):
                 "avg_loss": r.avg_loss,
                 "global_acc": r.global_acc,
                 "macro_f1": r.macro_f1,
+                "per_class_recall": dict(r.per_class_recall or {}),
                 "created_at": r.created_at.isoformat() if r.created_at else "",
             }
             for r in fl_rows
